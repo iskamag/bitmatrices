@@ -16,13 +16,24 @@ all: c cl hip
 # ---------------------------------------------------------------------------
 # CPU (C)
 # ---------------------------------------------------------------------------
-C_SRCS := $(wildcard c/*.c)
+# c/*.c are built generically by the wildcard rule below; offset_table.c is
+# excluded because it is size-adaptive (8-bit vs 16-bit segment LUT) and built
+# explicitly at both sizes.
+C_SRCS := $(filter-out c/offset_table.c,$(wildcard c/*.c))
 C_BINS := $(patsubst c/%.c,$(BUILD)/c/%,$(C_SRCS))
 
 $(BUILD)/c/%: c/%.c | $(BUILD)/c
 	$(CC) $(CFLAGS) -o $@ $<
 
-c: $(C_BINS)
+# Offset table: adaptive segment LUT, built at both sizes
+#   256 -> 8-bit segments (~4 KB LUT, fits L1)
+#   512 -> 16-bit segments (2 MB LUT, scales to 1024x1024)
+$(BUILD)/c/offset_table_256: c/offset_table.c | $(BUILD)/c
+	$(CC) $(CFLAGS) -DNUM_VECTORS=256 -DBITS=256 -o $@ $<
+$(BUILD)/c/offset_table_512: c/offset_table.c | $(BUILD)/c
+	$(CC) $(CFLAGS) -DNUM_VECTORS=512 -DBITS=512 -o $@ $<
+
+c: $(C_BINS) $(BUILD)/c/offset_table_256 $(BUILD)/c/offset_table_512
 
 # ---------------------------------------------------------------------------
 # OpenCL

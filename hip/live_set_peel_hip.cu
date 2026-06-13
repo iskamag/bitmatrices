@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #include <hip/hip_runtime.h>
 
@@ -24,7 +25,7 @@ static void build_graph(uint64_t *vectors, uint64_t *refs)
     ::memset(vectors, 0, sizeof(uint64_t) * NUM_VECTORS * WORDS);
     ::memset(refs,    0, sizeof(uint64_t) * NUM_VECTORS * WORDS);
 
-    srand(42);
+    srand(time(NULL));
     for (int i = 0; i < NUM_VECTORS; i++) {
         int range = i + 1;
         if (range > 256) range = 256;

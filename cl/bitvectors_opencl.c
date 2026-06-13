@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <CL/cl.h>
 
 #define NUM_VECTORS 256
@@ -39,6 +40,40 @@ static char *read_file(const char *path, size_t *out_len)
     fclose(f);
     *out_len = len;
     return buf;
+}
+
+/* Resolve the kernel source regardless of CWD: try the working directory,
+   the cl/ sibling, and the executable's own directory tree (Linux). */
+static char *find_kernel(size_t *out_len)
+{
+    static char exedir[4096], p1[4096], p2[4096];
+    const char *cands[8];
+    int n = 0;
+
+    cands[n++] = "kernel.cl";        /* run from cl/        */
+    cands[n++] = "cl/kernel.cl";     /* run from repo root  */
+    cands[n++] = "../cl/kernel.cl";  /* run from build/     */
+
+    ssize_t l = readlink("/proc/self/exe", exedir, sizeof(exedir) - 1);
+    if (l > 0) {
+        exedir[l] = '\0';
+        char *slash = strrchr(exedir, '/');
+        if (slash) *slash = '\0'; else strcpy(exedir, ".");
+        snprintf(p1, sizeof(p1), "%s/../cl/kernel.cl", exedir);     /* build/cl -> cl */
+        cands[n++] = p1;
+        snprintf(p2, sizeof(p2), "%s/../../cl/kernel.cl", exedir);  /* build/c  -> cl */
+        cands[n++] = p2;
+    }
+
+    for (int i = 0; i < n; i++) {
+        FILE *f = fopen(cands[i], "rb");
+        if (f) {
+            fclose(f);
+            return read_file(cands[i], out_len);
+        }
+    }
+    fprintf(stderr, "cannot locate kernel.cl (checked CWD, cl/, and exe dir)\n");
+    exit(1);
 }
 
 static void build_graph(uint64_t *vectors, uint64_t *refs)
@@ -110,7 +145,7 @@ int main(int argc, char **argv)
     cl_command_queue queue = clCreateCommandQueueWithProperties(ctx, device, NULL, &err); check(err, "queue");
 
     size_t src_len;
-    char *src = read_file("kernel.cl", &src_len);
+    char *src = find_kernel(&src_len);
 
     cl_program prog = clCreateProgramWithSource(ctx, 1, (const char **)&src, &src_len, &err); check(err, "program");
     err = clBuildProgram(prog, 1, &device, "", NULL, NULL);

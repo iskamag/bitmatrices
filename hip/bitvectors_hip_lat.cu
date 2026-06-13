@@ -24,7 +24,7 @@ static void build_graph(uint64_t *vectors, uint64_t *refs)
 {
     ::memset(vectors, 0, sizeof(uint64_t) * NUM_VECTORS * WORDS);
     ::memset(refs,    0, sizeof(uint64_t) * NUM_VECTORS * WORDS);
-    srand(42);
+    srand(time(NULL));
     for (int i = 0; i < NUM_VECTORS; i++) {
         int range = i + 1; if (range > 256) range = 256;
         int max = SET_BITS < range ? SET_BITS : range;
@@ -110,7 +110,11 @@ __device__ __forceinline__ void wf_or_dpp(
 }
 
 /* ------------------------------------------------------------------ */
-/*  Latency kernel                                                    */
+/*  Latency kernel (vertical)                                          */
+/*                                                                    */
+/*  A real horizontal kernel is NOT here: the previous "h" variant was */
+/*  a verbatim copy of the vertical kernel and benchmarked the wrong   */
+/*  thing.  The ballot-based horizontal lives in live_set_peel_hip.cu.  */
 /* ------------------------------------------------------------------ */
 
 __global__ void __launch_bounds__(32, 16)
@@ -188,86 +192,9 @@ live_set_v_latency(
         results[0] = checksum;
 }
 
-__global__ void __launch_bounds__(32, 16)
-live_set_h_latency(
-    const uint64_t * __restrict__ graph,
-    uint64_t *results,
-    int num_runs)
-{
-    __shared__ uint32_t lds[256 * 8];
-
-    int lane = threadIdx.x;
-
-    for (int i = lane; i < 256 * 8; i += 32)
-        lds[i] = ((const uint32_t *)graph)[i];
-
-    uint64_t checksum = 0;
-
-    for (int run = 0; run < num_runs; run++) {
-        uint32_t a0l = ~0u, a0h = ~0u, a1l = ~0u, a1h = ~0u;
-        uint32_t a2l = ~0u, a2h = ~0u, a3l = ~0u, a3h = ~0u;
-
-        int base = lane << 3;
-
-        {
-            uint32_t r0l = 0, r0h = 0, r1l = 0, r1h = 0;
-            uint32_t r2l = 0, r2h = 0, r3l = 0, r3h = 0;
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                int off = (base + i) << 3;
-                r0l |= lds[off+0]; r0h |= lds[off+1];
-                r1l |= lds[off+2]; r1h |= lds[off+3];
-                r2l |= lds[off+4]; r2h |= lds[off+5];
-                r3l |= lds[off+6]; r3h |= lds[off+7];
-            }
-            wf_or_dpp(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h);
-            a0l = r0l; a0h = r0h; a1l = r1l; a1h = r1h;
-            a2l = r2l; a2h = r2h; a3l = r3l; a3h = r3h;
-        }
-
-        for (int p = 1; p < PASSES; p++) {
-            uint32_t r0l = 0, r0h = 0, r1l = 0, r1h = 0;
-            uint32_t r2l = 0, r2h = 0, r3l = 0, r3h = 0;
-
-            int word = lane >> 3;
-            uint32_t mlo = (word == 0) ? a0l : (word == 1) ? a1l :
-                           (word == 2) ? a2l : a3l;
-            uint32_t mhi = (word == 0) ? a0h : (word == 1) ? a1h :
-                           (word == 2) ? a2h : a3h;
-            uint64_t mask = ((uint64_t)mhi << 32) | mlo;
-            uint64_t live = mask >> (base & 63);
-
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                if (live & (1ULL << i)) {
-                    int off = (base + i) << 3;
-                    r0l |= lds[off+0]; r0h |= lds[off+1];
-                    r1l |= lds[off+2]; r1h |= lds[off+3];
-                    r2l |= lds[off+4]; r2h |= lds[off+5];
-                    r3l |= lds[off+6]; r3h |= lds[off+7];
-                }
-            }
-            wf_or_dpp(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h);
-            a0l &= r0l; a0h &= r0h; a1l &= r1l; a1h &= r1h;
-            a2l &= r2l; a2h &= r2h; a3l &= r3l; a3h &= r3h;
-        }
-
-        if (lane == 0)
-            checksum ^= (((uint64_t)a0h<<32)|a0l) ^ (((uint64_t)a1h<<32)|a1l) ^
-                        (((uint64_t)a2h<<32)|a2l) ^ (((uint64_t)a3h<<32)|a3l) ^ (uint64_t)run;
-    }
-
-    if (lane == 0)
-        results[0] = checksum;
-}
-
 int main(int argc, char **argv)
 {
-    int vertical = 1;
-    if (argc > 1) {
-        if (::strcmp(argv[1], "horizontal") == 0) vertical = 0;
-        else if (::strcmp(argv[1], "vertical") == 0) vertical = 1;
-    }
+    (void)argc; (void)argv;
 
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
@@ -280,12 +207,10 @@ int main(int argc, char **argv)
     uint64_t *d_data, *d_out;
     HIP_CHECK(hipMalloc(&d_data, NUM_VECTORS * WORDS * sizeof(uint64_t)));
     HIP_CHECK(hipMalloc(&d_out, sizeof(uint64_t)));
+    HIP_CHECK(hipMemcpy(d_data, h_vectors, NUM_VECTORS * WORDS * sizeof(uint64_t), hipMemcpyHostToDevice));
 
-    uint64_t *host_data = vertical ? h_vectors : h_refs;
-    HIP_CHECK(hipMemcpy(d_data, host_data, NUM_VECTORS * WORDS * sizeof(uint64_t), hipMemcpyHostToDevice));
-
-    const char *label = vertical ? "vertical" : "horizontal";
-    printf("=== %s (DPP + ds_bpermute OR reduction, LDS-cached) ===\n", label);
+    printf("=== vertical (DPP + ds_bpermute OR reduction, LDS-cached) ===\n");
+    printf("(real horizontal: see live_set_peel_hip.cu)\n");
     printf("CPU AVX2 baseline: ~448 ns/run (89.6 ns/pass)\n\n");
     printf("%-12s %12s %12s %12s\n", "runs", "time(ms)", "ns/run", "ns/pass");
 
@@ -295,10 +220,7 @@ int main(int argc, char **argv)
         HIP_CHECK(hipEventCreate(&stop));
         HIP_CHECK(hipEventRecord(start));
 
-        if (vertical)
-            live_set_v_latency<<<1, 32>>>(d_data, d_out, n);
-        else
-            live_set_h_latency<<<1, 32>>>(d_data, d_out, n);
+        live_set_v_latency<<<1, 32>>>(d_data, d_out, n);
 
         HIP_CHECK(hipEventRecord(stop));
         HIP_CHECK(hipEventSynchronize(stop));
