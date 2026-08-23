@@ -2,7 +2,7 @@
  *
  * Points-to -> pointed-by bit-matrix transpose, accelerated with BMI2 PEXT.
  *
- * translate.c extracts one column at a time with sllv+movemask_pd: correct and
+ * translate.c extracts one column at a time with sllv+movemask: correct and
  * fast for a single column, but a FULL transpose revisits every source word
  * once per column (N reads per word).  This program instead performs a blocked
  * 8x8 bit-transpose: each source word is read once and each dest byte written
@@ -13,8 +13,16 @@
  *   PEXT(A, 0x0101010101010101ULL << m)
  * which gathers the 8 strided bits into the low byte in one instruction.
  *
+ * Measured on this machine (Zen 2, see c/pext_micro.c): PDEP/PEXT are
+ * microcoded and their cost SCALES WITH MASK DENSITY -- ~43 cycles even for
+ * an 8-bit mask, ~125 cycles at 32 set bits (popcnt: ~2).  One PEXT per 8x8
+ * block therefore costs more than the entire SWAR transpose of that block,
+ * so PEXT loses by ~19x on the full transpose and ~13x per column.
+ *
  * Both single-column (movemask vs PEXT) and full-transpose (movemask vs PEXT)
  * are benchmarked side by side and verified against a reference.
+ * See also c/bmi2_lab.c for further variants (blocked movemask, pshufb
+ * gather, qword-store SWAR) -- none beat plain SWAR here.
  *
  * Build: make c   (auto-discovered; requires BMI2: -march=native on Zen2+)
  */
@@ -160,7 +168,8 @@ static inline uint64_t transpose8x8(uint64_t x)
 
 /* ------------------------------------------------------------------ */
 /*  Full transpose: blocked 8x8 SWAR (reads each source word once).    */
-/*  PEXT is microcoded/slow on Zen2; the SWAR transpose wins.          */
+/*  PEXT is microcoded/slow on Zen2 (~43 cycles even for an 8-bit      */
+/*  mask, scaling with density); the SWAR transpose wins by ~19x.      */
 /* ------------------------------------------------------------------ */
 __attribute__((noinline))
 static void full_swar(RefSet *restrict refs)

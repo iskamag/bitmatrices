@@ -122,6 +122,63 @@ static void compute_all_pointed_by(RefSet *restrict refs)
 }
 
 /* ------------------------------------------------------------------ */
+/*  8x8 bit-matrix transpose on a uint64 (byte r = row r -> byte c).  */
+/*  Hacker's Delight / Bit Twiddling Hacks, three shift/mask steps.   */
+/* ------------------------------------------------------------------ */
+static inline uint64_t transpose8x8(uint64_t x)
+{
+    uint64_t t;
+    t = (x ^ (x >> 7))  & 0x00AA00AA00AA00AAULL;
+    x = x ^ t ^ (t << 7);
+    t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCCULL;
+    x = x ^ t ^ (t << 14);
+    t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0ULL;
+    x = x ^ t ^ (t << 28);
+    return x;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Full transpose, blocked 8x8 SWAR over the ROW-major matrix.       */
+/*  Reads each source word once (vs N passes above): gathers byte cb  */
+/*  of 8 consecutive rows' word cw, transposes, emits one byte to     */
+/*  each of 8 pointed-by rows.  ~2x faster than compute_all_pointed_  */
+/*  by; word-major storage would be needed to go further (see         */
+/*  bmi2_lab.c / translate_bmi2.c).                                   */
+/* ------------------------------------------------------------------ */
+__attribute__((noinline))
+static void compute_all_pointed_by_blocked(RefSet *restrict refs)
+{
+    for (int R = 0; R < NUM_VECTORS; R += 8) {
+        int rw = R >> 6;
+        int rb = (R & 63) >> 3;
+        for (int cw = 0; cw < VEC_WORDS; cw++) {
+            for (int cb = 0; cb < 8; cb++) {
+                uint64_t A = 0;
+                for (int k = 0; k < 8; k++)
+                    A |= (uint64_t)((const uint8_t *)&pt[R + k][cw])[cb]
+                         << (k * 8);
+                uint64_t At = transpose8x8(A);
+                for (int m = 0; m < 8; m++)
+                    ((uint8_t *)&refs[cw * 64 + cb * 8 + m][rw])[rb] =
+                        (uint8_t)((At >> (m * 8)) & 0xFF);
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+
+static int verify_pointed_by(const RefSet *r)
+{
+    for (int i = 0; i < NUM_VECTORS; i++)
+        for (int j = 0; j < NUM_VECTORS; j++) {
+            int has_pt = (pt[i][j >> 6] >> (j & 63)) & 1;
+            int has_pb = (r[j][i >> 6] >> (i & 63)) & 1;
+            if (has_pt != has_pb)
+                return 0;
+        }
+    return 1;
+}
 
 static void print_bits(const uint64_t *words, int nbits)
 {
@@ -167,7 +224,7 @@ int main(void)
     printf("column size: %.1f KB\n", col_kb);
     printf("\n");
 
-    /* benchmark: full matrix transpose (all columns) */
+    /* benchmark: full matrix transpose (all columns), N-pass baseline */
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int run = 0; run < (RUNS / 256 + 1); run++) {
         compute_all_pointed_by(refs);
@@ -181,13 +238,41 @@ int main(void)
     double ns_col_full  = ns_run_full / NUM_VECTORS;
     double matrix_kb = (double)(NUM_VECTORS * VEC_WORDS * sizeof(uint64_t)) / 1024.0;
     double peak_gb_s_full = (matrix_kb * 1024.0 * full_runs / sec_full) / 1e9;
+    int npass_ok = verify_pointed_by((const RefSet *)refs);
 
-    printf("%d runs x %d columns (full transpose, ROW-MAJOR)\n", full_runs, NUM_VECTORS);
+    printf("%d runs x %d columns (full transpose, ROW-MAJOR, %d-pass)\n",
+           full_runs, NUM_VECTORS, NUM_VECTORS);
     printf("%-12s %10s %12s %12s %12s\n",
            "phase", "time(s)", "runs/sec", "ns/column", "peak GB/s");
-    printf("%-12s %10.3f %12.0f %12.1f %12.1f\n",
-           "transpose", sec_full, full_runs / sec_full, ns_col_full, peak_gb_s_full);
+    printf("%-12s %10.3f %12.0f %12.1f %12.1f %s\n",
+           "transpose", sec_full, full_runs / sec_full, ns_col_full,
+           peak_gb_s_full, npass_ok ? "" : "FAIL");
     printf("matrix size: %.1f KB\n", matrix_kb);
+    printf("\n");
+
+    /* benchmark: blocked SWAR full transpose (reads each word once) */
+    compute_all_pointed_by_blocked(refs);
+    int blk_ok = verify_pointed_by((const RefSet *)refs);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int run = 0; run < (RUNS / 256 + 1); run++) {
+        compute_all_pointed_by_blocked(refs);
+        asm volatile("" : : "m"(refs) : "memory");
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+
+    double sec_blk = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double ns_col_blk = (sec_blk / full_runs) * 1e9 / NUM_VECTORS;
+    double peak_gb_s_blk = (matrix_kb * 1024.0 * full_runs / sec_blk) / 1e9;
+
+    printf("%d runs x %d columns (full transpose, ROW-MAJOR, blocked swar)\n",
+           full_runs, NUM_VECTORS);
+    printf("%-12s %10s %12s %12s %12s\n",
+           "phase", "time(s)", "runs/sec", "ns/column", "peak GB/s");
+    printf("%-12s %10.3f %12.0f %12.1f %12.1f %s\n",
+           "transpose", sec_blk, full_runs / sec_blk, ns_col_blk,
+           peak_gb_s_blk, blk_ok ? "" : "FAIL");
+    printf("speedup vs %d-pass: %.2fx\n",
+           NUM_VECTORS, sec_full / sec_blk);
     printf("\n");
 
     printf("Pointed-by column for target %d:\n", target);
