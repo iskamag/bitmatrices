@@ -16,24 +16,16 @@ all: c cl hip
 # ---------------------------------------------------------------------------
 # CPU (C)
 # ---------------------------------------------------------------------------
-# c/*.c are built generically by the wildcard rule below; offset_table.c is
-# excluded because it is size-adaptive (8-bit vs 16-bit segment LUT) and built
-# explicitly at both sizes.
-C_SRCS := $(filter-out c/offset_table.c,$(wildcard c/*.c))
+# c/*.c are built generically by the wildcard rule below; each binary's
+# matrix size (and, in offset_table, its segment-LUT width) follows the
+# NUM_BITS default in c/config.h unless overridden with -DNUM_BITS=...
+C_SRCS := $(wildcard c/*.c)
 C_BINS := $(patsubst c/%.c,$(BUILD)/c/%,$(C_SRCS))
 
 $(BUILD)/c/%: c/%.c | $(BUILD)/c
 	$(CC) $(CFLAGS) -o $@ $<
 
-# Offset table: adaptive segment LUT, built at both sizes
-#   256 -> 8-bit segments (~4 KB LUT, fits L1)
-#   512 -> 16-bit segments (2 MB LUT, scales to 1024x1024)
-$(BUILD)/c/offset_table_256: c/offset_table.c | $(BUILD)/c
-	$(CC) $(CFLAGS) -DNUM_VECTORS=256 -DBITS=256 -o $@ $<
-$(BUILD)/c/offset_table_512: c/offset_table.c | $(BUILD)/c
-	$(CC) $(CFLAGS) -DNUM_VECTORS=512 -DBITS=512 -o $@ $<
-
-c: $(C_BINS) $(BUILD)/c/offset_table_256 $(BUILD)/c/offset_table_512
+c: $(C_BINS)
 
 # ---------------------------------------------------------------------------
 # OpenCL
@@ -52,6 +44,18 @@ HIP_BINS := $(patsubst hip/%.cu,$(BUILD)/hip/%,$(HIP_SRCS))
 $(BUILD)/hip/%: hip/%.cu | $(BUILD)/hip
 	$(HIPCC) $(HIPFLAGS) -o $@ $<
 
+# Single-wave scalar-mask kernel. Force matching code generation and ballot
+# width; a 64-thread launch alone does not select wave64 on RDNA.
+$(BUILD)/hip/live_set_scalar_hip: hip/live_set_scalar_hip.cu hip/live_set_scalar.h | $(BUILD)/hip
+	$(HIPCC) $(HIPFLAGS) -mno-wavefrontsize64 -o $@ $<
+
+$(BUILD)/hip/live_set_scalar_hip_wave64: hip/live_set_scalar_hip.cu hip/live_set_scalar.h | $(BUILD)/hip
+	$(HIPCC) $(HIPFLAGS) -mwavefrontsize64 -DPEEL_WAVE_SIZE=64 -o $@ $<
+
+.PHONY: hip-scalar hip-scalar-wave64
+hip-scalar: $(BUILD)/hip/live_set_scalar_hip
+hip-scalar-wave64: $(BUILD)/hip/live_set_scalar_hip_wave64
+
 # Assembly kernel
 ASM_CO := live_set_asm.co
 
@@ -67,14 +71,7 @@ $(ASM_CO): hip/live_set_asm.s hip/live_set_dpp_reduce.inc hip/live_set_passes.in
 $(BUILD)/hip/run_asm: hip/run_asm.cu $(ASM_CO) | $(BUILD)/hip
 	$(HIPCC) $(HIPFLAGS) -o $@ $<
 
-# Offset table 256 and 512 variants
-$(BUILD)/hip/offset_table_hip_256: hip/offset_table_hip.cu | $(BUILD)/hip
-	$(HIPCC) $(HIPFLAGS) -DNUM_VECTORS=256 -DBITS=256 -o $@ $<
-
-$(BUILD)/hip/offset_table_hip_512: hip/offset_table_hip.cu | $(BUILD)/hip
-	$(HIPCC) $(HIPFLAGS) -DNUM_VECTORS=512 -DBITS=512 -o $@ $<
-
-hip: $(HIP_BINS) $(BUILD)/hip/run_asm $(BUILD)/hip/offset_table_hip_256 $(BUILD)/hip/offset_table_hip_512
+hip: $(HIP_BINS) $(BUILD)/hip/run_asm
 
 # ---------------------------------------------------------------------------
 # Clean

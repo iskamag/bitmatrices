@@ -14,39 +14,16 @@
  *
  * Build: make c   (auto-discovered)
  */
-#include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <time.h>
-#include <immintrin.h>
 
-#ifndef NUM_VECTORS
-#define NUM_VECTORS 256
-#endif
+#include "config.h"
+#include "points_to.h"
 
-#ifndef BITS
-#define BITS        256
-#endif
 
-#ifndef SET_BITS
-#define SET_BITS    8
-#endif
-
-#ifndef PASSES
-#define PASSES      5
-#endif
-
-#ifndef RUNS
-#define RUNS        10000000
-#endif
-
-#define VEC_REGS         (((BITS) + 255) / 256)
-#define VEC_WORDS        (((BITS) + 63) / 64)
-#define ACTIVE_WORDS     ((NUM_VECTORS) / 64)
+#define VEC_REGS         (((NUM_BITS) + 255) / 256)
 #define VECTORS_PER_WORD 64
 
 #if (VEC_WORDS % 4) != 0
-#error "transpose_layout requires BITS to be a multiple of 256"
+#error "transpose_layout requires NUM_BITS to be a multiple of 256"
 #endif
 
 typedef union {
@@ -55,7 +32,7 @@ typedef union {
 } Vector;
 
 /* word-major source: matrix[w][i] = word w of object i's outgoing row */
-static uint64_t matrix[VEC_WORDS][NUM_VECTORS] __attribute__((aligned(32)));
+static uint64_t matrix[VEC_WORDS][NUM_BITS] __attribute__((aligned(32)));
 
 /* ------------------------------------------------------------------ */
 /*  dense fast-path: OR 64 vectors with 4 interleaved accumulators    */
@@ -95,7 +72,7 @@ static uint64_t matrix[VEC_WORDS][NUM_VECTORS] __attribute__((aligned(32)));
 __attribute__((noinline))
 static void transpose_layout(Vector *restrict vectors)
 {
-    for (int i = 0; i < NUM_VECTORS; i += 4) {
+    for (int i = 0; i < NUM_BITS; i += 4) {
         for (int r = 0; r < VEC_REGS; r++) {
             int w0 = r * 4;
             __m256i a = _mm256_loadu_si256((const __m256i *)&matrix[w0 + 0][i]);
@@ -197,54 +174,20 @@ static void scalar_live_set(uint64_t *restrict out,
 
 /* ------------------------------------------------------------------ */
 
-static void print_bits(const uint64_t *words, int nbits)
-{
-    for (int i = 0; i < nbits; i++)
-        putchar(((words[i >> 6] >> (i & 63)) & 1) ? '-' : '.');
-    putchar('\n');
-}
-
 int main(void)
 {
     srand(time(NULL));
-    static Vector vectors[NUM_VECTORS];
+    static Vector vectors[NUM_BITS];
     static Vector result;
     uint64_t ref[VEC_REGS * 4];
 
-    /* build reference graph in word-major layout: each object i references
-       SET_BITS lower-or-equal objects */
-    for (int i = 0; i < NUM_VECTORS; i++) {
-        int range = i + 1;
-        if (range > BITS)
-            range = BITS;
-        int max = SET_BITS < range ? SET_BITS : range;
-        int set = 0;
-        while (set < max) {
-            int bit  = rand() % range;
-            int w    = bit >> 6;
-            int b    = bit & 63;
-            uint64_t mask = 1ULL << b;
-            if (!(matrix[w][i] & mask)) {
-                matrix[w][i] |= mask;
-                set++;
-            }
-        }
-    }
-
-    /* object N-1 is root, every object points to it */
-    {
-        int root = NUM_VECTORS - 1;
-        int w    = root >> 6;
-        int b    = root & 63;
-        uint64_t mask = 1ULL << b;
-        for (int i = 0; i < NUM_VECTORS; i++)
-            matrix[w][i] |= mask;
-    }
+    build_graph_wm(matrix);
+    mark_root_wm(matrix);
 
     /* --- verify the layout transpose itself --- */
     transpose_layout(vectors);
     int tr_ok = 1;
-    for (int i = 0; i < NUM_VECTORS && tr_ok; i++)
+    for (int i = 0; i < NUM_BITS && tr_ok; i++)
         for (int w = 0; w < VEC_WORDS; w++)
             if (vectors[i].word[w] != matrix[w][i]) {
                 tr_ok = 0;
@@ -262,7 +205,7 @@ int main(void)
 
     double tr_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     double tr_ns  = (tr_sec / RUNS) * 1e9;
-    double tr_kb  = (double)(NUM_VECTORS * VEC_WORDS * sizeof(uint64_t)) / 1024.0;
+    double tr_kb  = (double)(NUM_BITS * VEC_WORDS * sizeof(uint64_t)) / 1024.0;
     double tr_gbs = (tr_kb * 1024.0 * RUNS / tr_sec) / 1e9;
 
     /* --- benchmark the vertical peel (= fast horizontal) --- */
@@ -276,7 +219,7 @@ int main(void)
     double live_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     double live_ns  = (live_sec / RUNS) * 1e9;
     double live_ns_pass = live_ns / PASSES;
-    double graph_kb = (double)NUM_VECTORS * sizeof(Vector) / 1024.0;
+    double graph_kb = (double)NUM_BITS * sizeof(Vector) / 1024.0;
     double live_gbs = (graph_kb * 1024.0 * PASSES * RUNS / live_sec) / 1e9;
 
     /* --- verify the live set vs scalar reference --- */
@@ -289,7 +232,7 @@ int main(void)
         }
 
     printf("transpose_layout : word-major -> row-contiguous + vertical peel\n");
-    printf("graph size       : %.1f KB (%dx%d)\n", graph_kb, NUM_VECTORS, BITS);
+    printf("graph size       : %.1f KB (%dx%d)\n", graph_kb, NUM_BITS, NUM_BITS);
     printf("\n");
     printf("%-12s %10s %12s %12s %12s\n",
            "phase", "time(s)", "runs/sec", "ns/run", "ns/pass");
@@ -305,7 +248,7 @@ int main(void)
     printf("verify       : transpose %s | live set %s\n",
            tr_ok ? "PASS" : "FAIL",
            live_ok ? "PASS" : "FAIL");
-    print_bits(result.word, BITS);
+    print_bits(result.word, NUM_BITS);
 
     return 0;
 }

@@ -1,39 +1,15 @@
-#include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <time.h>
-#include <immintrin.h>
+#include "config.h"
+#include "points_to.h"
 
-#ifndef NUM_VECTORS
-#define NUM_VECTORS 256
-#endif
-
-#ifndef BITS
-#define BITS        256
-#endif
-
-#ifndef SET_BITS
-#define SET_BITS    8
-#endif
-
-#ifndef PASSES
-#define PASSES      5
-#endif
-
-#ifndef RUNS
-#define RUNS        10000000
-#endif
 
 /* ------------------------------------------------------------------ */
 /*  Word-major layout: matrix[w][i] = word w of the outgoing row      */
 /*  for source object i.  Each "word plane" w is a contiguous array   */
-/*  of NUM_VECTORS uint64_t values.                                   */
+/*  of NUM_BITS uint64_t values.                                   */
 /* ------------------------------------------------------------------ */
-#define VEC_WORDS      ((BITS + 63) / 64)
-#define ACTIVE_WORDS   ((NUM_VECTORS + 63) / 64)
 #define VECTORS_PER_WORD 64
 
-static uint64_t matrix[VEC_WORDS][NUM_VECTORS];
+static uint64_t matrix[VEC_WORDS][NUM_BITS];
 
 /* ------------------------------------------------------------------ */
 /*  Dense OR of 64 contiguous uint64_t values using AVX2.             */
@@ -58,13 +34,6 @@ static inline uint64_t dense_or_64(const uint64_t *plane)
     union { __m256i v; uint64_t w[4]; } u;
     u.v = acc;
     return u.w[0] | u.w[1] | u.w[2] | u.w[3];
-}
-
-static void print_bits(const uint64_t *words, int nbits)
-{
-    for (int i = 0; i < nbits; i++)
-        putchar(((words[i >> 6] >> (i & 63)) & 1) ? '-' : '.');
-    putchar('\n');
 }
 
 /* ------------------------------------------------------------------ */
@@ -120,34 +89,9 @@ int main(void)
 {
     srand(time(NULL));
 
-    /* build reference graph in word-major layout */
-    for (int i = 0; i < NUM_VECTORS; i++) {
-        int range = i + 1;
-        if (range > BITS)
-            range = BITS;
-        int max = SET_BITS < range ? SET_BITS : range;
-        int set = 0;
-        while (set < max) {
-            int bit  = rand() % range;
-            int w    = bit >> 6;
-            int b    = bit & 63;
-            uint64_t mask = 1ULL << b;
-            if (!(matrix[w][i] & mask)) {
-                matrix[w][i] |= mask;
-                set++;
-            }
-        }
-    }
+    build_graph_wm(matrix);
 
-    /* object N-1 is root, every object points to it */
-    {
-        int root = NUM_VECTORS - 1;
-        int w    = root >> 6;
-        int b    = root & 63;
-        uint64_t mask = 1ULL << b;
-        for (int i = 0; i < NUM_VECTORS; i++)
-            matrix[w][i] |= mask;
-    }
+    mark_root_wm(matrix);
 
     uint64_t result[VEC_WORDS];
 
@@ -162,14 +106,14 @@ int main(void)
     double sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     double ns_run  = (sec / RUNS) * 1e9;
     double ns_pass = ns_run / PASSES;
-    double matrix_kb = (double)NUM_VECTORS * VEC_WORDS * sizeof(uint64_t) / 1024.0;
+    double matrix_kb = (double)NUM_BITS * VEC_WORDS * sizeof(uint64_t) / 1024.0;
     double peak_gb_s = (matrix_kb * 1024.0 * PASSES * RUNS / sec) / 1e9;
 
     printf("%d runs x %d passes (WORD-MAJOR vertical)\n", RUNS, PASSES);
     printf("throughput : %.0f runs/sec\n", RUNS / sec);
     printf("time       : %.1f ns/run, %.1f ns/pass\n", ns_run, ns_pass);
     printf("matrix size: %.1f KB | peak bandwidth: %.1f GB/s\n", matrix_kb, peak_gb_s);
-    print_bits(result, BITS);
+    print_bits(result, NUM_BITS);
 
     return 0;
 }

@@ -126,6 +126,8 @@ live_set_peel_latency(
             active1 = ((uint64_t) next_words[3] << 32) | next_words[2];
             active2 = ((uint64_t) next_words[5] << 32) | next_words[4];
             active3 = ((uint64_t) next_words[7] << 32) | next_words[6];
+            // All waves must finish reading before any overwrites next_words.
+            __syncthreads();
         }
 
         if (tid == 0)

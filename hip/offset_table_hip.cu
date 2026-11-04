@@ -6,12 +6,8 @@
 
 #include <hip/hip_runtime.h>
 
-#ifndef NUM_VECTORS
-#define NUM_VECTORS 512
-#endif
-
-#ifndef BITS
-#define BITS NUM_VECTORS
+#ifndef NUM_BITS
+#define NUM_BITS 512
 #endif
 
 #ifndef SET_BITS
@@ -22,12 +18,12 @@
 #define PASSES 5
 #endif
 
-#define WORDS ((NUM_VECTORS + 63) / 64)
+#define WORDS ((NUM_BITS + 63) / 64)
 #define SEG_BITS 16
-#define SEGMENTS (NUM_VECTORS / SEG_BITS)
+#define SEGMENTS (NUM_BITS / SEG_BITS)
 
-static_assert(NUM_VECTORS % SEG_BITS == 0, "NUM_VECTORS must be a multiple of 16");
-static_assert(SEGMENTS <= 32, "NUM_VECTORS must fit in one wave");
+static_assert(NUM_BITS % SEG_BITS == 0, "NUM_BITS must be a multiple of 16");
+static_assert(SEGMENTS <= 32, "NUM_BITS must fit in one wave");
 
 #define HIP_CHECK(call) do { \
     hipError_t err = call; \
@@ -60,12 +56,12 @@ static void init_offset_tables(uint32_t packed[256][4], uint8_t counts[256])
 
 static void build_graph(uint64_t *vectors)
 {
-    ::memset(vectors, 0, sizeof(uint64_t) * NUM_VECTORS * WORDS);
+    ::memset(vectors, 0, sizeof(uint64_t) * NUM_BITS * WORDS);
 
     srand(time(NULL));
-    for (int i = 0; i < NUM_VECTORS; i++) {
+    for (int i = 0; i < NUM_BITS; i++) {
         int range = i + 1;
-        if (range > BITS) range = BITS;
+        if (range > NUM_BITS) range = NUM_BITS;
         int max = SET_BITS < range ? SET_BITS : range;
         int set = 0;
         while (set < max) {
@@ -80,11 +76,11 @@ static void build_graph(uint64_t *vectors)
         }
     }
 
-    int root = NUM_VECTORS - 1;
+    int root = NUM_BITS - 1;
     int rw = root >> 6;
     int rb = root & 63;
     uint64_t rmask = 1ULL << rb;
-    for (int i = 0; i < NUM_VECTORS; i++)
+    for (int i = 0; i < NUM_BITS; i++)
         vectors[i * WORDS + rw] |= rmask;
 }
 
@@ -102,7 +98,7 @@ static void compute_live_set_reference(uint64_t *active_out,
             for (int b = 0; b < 64; b++) {
                 if (a & (1ULL << b)) {
                     int obj = (w << 6) + b;
-                    if (obj >= NUM_VECTORS) break;
+                    if (obj >= NUM_BITS) break;
                     for (int j = 0; j < WORDS; j++)
                         acc[j] |= vectors[obj * WORDS + j];
                 }
@@ -121,7 +117,7 @@ static void compute_offset_table_reference(uint16_t *offsets,
 {
     int dead_before = 0;
 
-    for (int i = 0; i < NUM_VECTORS; i++) {
+    for (int i = 0; i < NUM_BITS; i++) {
         uint64_t bit = (live_set[i >> 6] >> (i & 63)) & 1ULL;
         offsets[i] = (uint16_t)dead_before;
         dead_before += (int)(bit == 0);
@@ -151,7 +147,7 @@ __device__ __forceinline__ unsigned wave_prefix_exclusive(unsigned value, int la
     return wave_prefix_inclusive(value, lane) - value;
 }
 
-#if NUM_VECTORS == 256
+#if NUM_BITS == 256
 
 __global__ void __launch_bounds__(32, 1)
 offset_table_latency(const uint64_t * __restrict__ live_set,
@@ -175,7 +171,7 @@ offset_table_latency(const uint64_t * __restrict__ live_set,
     out.w = offset_delta8_packed[bits][3] + rep;
 
     for (int run = 0; run < num_runs; run++) {
-        uint4 *dst = (uint4 *)(offsets + (size_t)run * NUM_VECTORS + base_obj);
+        uint4 *dst = (uint4 *)(offsets + (size_t)run * NUM_BITS + base_obj);
         dst[0] = out;
     }
 }
@@ -216,7 +212,7 @@ offset_table_latency(const uint64_t * __restrict__ live_set,
     out1.w = offset_delta8_packed[hi_bits][3] + rep1;
 
     for (int run = 0; run < num_runs; run++) {
-        uint4 *dst = (uint4 *)(offsets + (size_t)run * NUM_VECTORS + base_obj);
+        uint4 *dst = (uint4 *)(offsets + (size_t)run * NUM_BITS + base_obj);
         dst[0] = out0;
         dst[1] = out1;
     }
@@ -237,9 +233,9 @@ int main(int argc, char **argv)
     printf("Device: %s, CU: %d, Wavefront: %d\n\n",
            prop.name, prop.multiProcessorCount, prop.warpSize);
 
-    uint64_t h_vectors[NUM_VECTORS * WORDS];
+    uint64_t h_vectors[NUM_BITS * WORDS];
     uint64_t h_live_set[WORDS];
-    uint16_t h_offsets[NUM_VECTORS];
+    uint16_t h_offsets[NUM_BITS];
     uint32_t h_offset_delta8_packed[256][4];
     uint8_t h_dead_count8[256];
     build_graph(h_vectors);
@@ -249,7 +245,7 @@ int main(int argc, char **argv)
 
     uint64_t *d_live_set = nullptr;
     uint16_t *d_offsets = nullptr;
-    size_t offsets_bytes = (size_t)max_runs * NUM_VECTORS * sizeof(uint16_t);
+    size_t offsets_bytes = (size_t)max_runs * NUM_BITS * sizeof(uint16_t);
     HIP_CHECK(hipMalloc(&d_live_set, sizeof(h_live_set)));
     HIP_CHECK(hipMalloc(&d_offsets, offsets_bytes));
     HIP_CHECK(hipMemcpy(d_live_set, h_live_set, sizeof(h_live_set), hipMemcpyHostToDevice));
@@ -261,10 +257,10 @@ int main(int argc, char **argv)
                                 sizeof(h_dead_count8)));
 
     printf("=== offset table from precomputed live set ===\n");
-    printf("objects    : %d\n", NUM_VECTORS);
+    printf("objects    : %d\n", NUM_BITS);
     printf("input      : final live-set bitvector\n");
     printf("not timed  : graph build or live-set computation\n");
-#if NUM_VECTORS == 256
+#if NUM_BITS == 256
     printf("kernel     : %d threads, 8 objects/lane\n\n", 32);
 #else
     printf("kernel     : %d threads, %d objects/lane\n\n", 32, SEG_BITS);
@@ -296,14 +292,14 @@ int main(int argc, char **argv)
     }
 
     if (verify) {
-        uint16_t got[NUM_VECTORS];
+        uint16_t got[NUM_BITS];
         hipLaunchKernelGGL(offset_table_latency, dim3(1), dim3(32), 0, 0,
                            d_live_set, d_offsets, 1);
         HIP_CHECK(hipGetLastError());
         HIP_CHECK(hipMemcpy(got, d_offsets, sizeof(got), hipMemcpyDeviceToHost));
 
         bool ok = true;
-        for (int i = 0; i < NUM_VECTORS; i++) {
+        for (int i = 0; i < NUM_BITS; i++) {
             if (got[i] != h_offsets[i]) {
                 printf("\nMismatch at %d: got %u expected %u\n",
                        i, (unsigned)got[i], (unsigned)h_offsets[i]);
@@ -314,7 +310,7 @@ int main(int argc, char **argv)
 
         if (ok) {
             unsigned offset_sum = 0;
-            for (int i = 0; i < NUM_VECTORS; i++)
+            for (int i = 0; i < NUM_BITS; i++)
                 offset_sum += got[i];
             printf("\nVerification: PASS\n");
             printf("reference   : CPU live set -> CPU offset table\n");
