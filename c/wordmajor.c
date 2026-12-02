@@ -80,35 +80,33 @@ static void compute_live_set(uint64_t *restrict out, int passes)
 }
 
 /* ------------------------------------------------------------------ */
-/*  AVX-512 word-major reduction: dense saturation early-exit +        */
-/*  source-group hybrid (ctz vs masked ZMM)                            */
+/*  AVX-512 word-major reduction: full 512-bit ZMM dense pass with     */
+/*  saturation early-exit + source-group hybrid (ctz vs masked ZMM)    */
 /* ------------------------------------------------------------------ */
 __attribute__((target("avx512f,avx512vl,popcnt"), noinline))
 static void vl_dense(uint64_t *restrict out)
 {
     int probe_first = matrix[0][0] != 0;
     for (int w = 0; w < VEC_WORDS; w++) {
-        __m256i a = _mm256_loadu_si256((const __m256i *)(matrix[w]));
-        __m256i b = _mm256_loadu_si256((const __m256i *)(matrix[w] + 4));
-        __m256i c = _mm256_loadu_si256((const __m256i *)(matrix[w] + 8));
-        __m256i d = _mm256_loadu_si256((const __m256i *)(matrix[w] + 12));
+        __m512i a = _mm512_loadu_si512(matrix[w]);
+        __m512i b = _mm512_loadu_si512(matrix[w] + 8);
+        __m512i c = _mm512_loadu_si512(matrix[w] + 16);
+        __m512i d = _mm512_loadu_si512(matrix[w] + 24);
         if (probe_first) {
-            __m256i p = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
-            __m128i h = _mm_or_si128(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
-            if (((uint64_t)_mm_cvtsi128_si64(h) | (uint64_t)_mm_extract_epi64(h, 1)) == UINT64_MAX) {
+            __m512i p = _mm512_or_si512(_mm512_or_si512(a, b), _mm512_or_si512(c, d));
+            if ((uint64_t)_mm512_reduce_or_epi64(p) == UINT64_MAX) {
                 out[w] = UINT64_MAX;
                 continue;
             }
         }
-        for (int i = 16; i < NUM_BITS; i += 16) {
-            a = _mm256_or_si256(a, _mm256_loadu_si256((const __m256i *)(matrix[w] + i)));
-            b = _mm256_or_si256(b, _mm256_loadu_si256((const __m256i *)(matrix[w] + i + 4)));
-            c = _mm256_or_si256(c, _mm256_loadu_si256((const __m256i *)(matrix[w] + i + 8)));
-            d = _mm256_or_si256(d, _mm256_loadu_si256((const __m256i *)(matrix[w] + i + 12)));
+        for (int i = 32; i < NUM_BITS; i += 32) {
+            a = _mm512_or_si512(a, _mm512_loadu_si512(matrix[w] + i));
+            b = _mm512_or_si512(b, _mm512_loadu_si512(matrix[w] + i + 8));
+            c = _mm512_or_si512(c, _mm512_loadu_si512(matrix[w] + i + 16));
+            d = _mm512_or_si512(d, _mm512_loadu_si512(matrix[w] + i + 24));
         }
-        a = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
-        __m128i x = _mm_or_si128(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-        out[w] = (uint64_t)_mm_cvtsi128_si64(x) | (uint64_t)_mm_extract_epi64(x, 1);
+        __m512i acc = _mm512_or_si512(_mm512_or_si512(a, b), _mm512_or_si512(c, d));
+        out[w] = _mm512_reduce_or_epi64(acc);
     }
 }
 
@@ -138,7 +136,7 @@ static inline void or512_partial(uint64_t *restrict out, const uint64_t *restric
         uint64_t a = active[aw];
         if (!a)
             continue;
-        if (__builtin_popcountll(a) <= (NUM_BITS == 512 ? 16 : 12)) {
+        if (__builtin_popcountll(a) <= 8) {
             while (a) {
                 unsigned src = 64 * aw + __builtin_ctzll(a);
                 a &= a - 1;
@@ -155,6 +153,8 @@ static inline void or512_partial(uint64_t *restrict out, const uint64_t *restric
             } else {
                 for (int b = 0; b < 64; b += 8) {
                     __mmask8 k = (__mmask8)(a >> b);
+                    if (!k)
+                        continue;
                     int src = 64 * aw + b;
 #pragma GCC unroll 8
                     for (int w = 0; w < VEC_WORDS; w++)

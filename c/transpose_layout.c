@@ -54,32 +54,38 @@ static inline void transpose_layout_avx512_core(Vector *restrict dst,
                                                 int fuse_peel)
 {
 #if VEC_WORDS == 4
-    __m256i s0 = _mm256_setzero_si256(), s1 = s0, s2 = s0, s3 = s0;
-    for (int i = 0; i < NUM_BITS; i += 4) {
-        __m256i a = _mm256_loadu_si256((const __m256i *)&matrix[0][i]);
-        __m256i b = _mm256_loadu_si256((const __m256i *)&matrix[1][i]);
-        __m256i c = _mm256_loadu_si256((const __m256i *)&matrix[2][i]);
-        __m256i d = _mm256_loadu_si256((const __m256i *)&matrix[3][i]);
-        __m256i l = _mm256_unpacklo_epi64(a, b), h = _mm256_unpackhi_epi64(a, b);
-        __m256i m = _mm256_unpacklo_epi64(c, d), n = _mm256_unpackhi_epi64(c, d);
-        __m256i r0 = _mm256_permute2x128_si256(l, m, 0x20);
-        __m256i r1 = _mm256_permute2x128_si256(h, n, 0x20);
-        __m256i r2 = _mm256_permute2x128_si256(l, m, 0x31);
-        __m256i r3 = _mm256_permute2x128_si256(h, n, 0x31);
-        dst[i + 0].reg[0] = r0;
-        dst[i + 1].reg[0] = r1;
-        dst[i + 2].reg[0] = r2;
-        dst[i + 3].reg[0] = r3;
+    /* Paired 8x4 ZMM network: 4x 512-bit loads -> 4x 512-bit stores (2 rows/ZMM). */
+    __m512i s0 = _mm512_setzero_si512(), s1 = s0, s2 = s0, s3 = s0;
+    for (int i = 0; i < NUM_BITS; i += 8) {
+        __m512i a = _mm512_loadu_si512(&matrix[0][i]);
+        __m512i b = _mm512_loadu_si512(&matrix[1][i]);
+        __m512i c = _mm512_loadu_si512(&matrix[2][i]);
+        __m512i d = _mm512_loadu_si512(&matrix[3][i]);
+        __m512i l = _mm512_unpacklo_epi64(a, b), h = _mm512_unpackhi_epi64(a, b);
+        __m512i m = _mm512_unpacklo_epi64(c, d), n = _mm512_unpackhi_epi64(c, d);
+        __m512i x = _mm512_shuffle_i64x2(l, m, 0x88), y = _mm512_shuffle_i64x2(h, n, 0x88);
+        __m512i z = _mm512_shuffle_i64x2(l, m, 0xdd), t = _mm512_shuffle_i64x2(h, n, 0xdd);
+        __m512i p0 = _mm512_shuffle_i64x2(x, y, 0x88);
+        __m512i p1 = _mm512_shuffle_i64x2(z, t, 0x88);
+        __m512i p2 = _mm512_shuffle_i64x2(x, y, 0xdd);
+        __m512i p3 = _mm512_shuffle_i64x2(z, t, 0xdd);
+        _mm512_storeu_si512(dst[i + 0].word, p0);
+        _mm512_storeu_si512(dst[i + 2].word, p1);
+        _mm512_storeu_si512(dst[i + 4].word, p2);
+        _mm512_storeu_si512(dst[i + 6].word, p3);
         if (fuse_peel) {
-            s0 = _mm256_or_si256(s0, r0);
-            s1 = _mm256_or_si256(s1, r1);
-            s2 = _mm256_or_si256(s2, r2);
-            s3 = _mm256_or_si256(s3, r3);
+            s0 = _mm512_or_si512(s0, p0);
+            s1 = _mm512_or_si512(s1, p1);
+            s2 = _mm512_or_si512(s2, p2);
+            s3 = _mm512_or_si512(s3, p3);
         }
     }
-    if (fuse_peel)
+    if (fuse_peel) {
+        __m512i acc = _mm512_or_si512(_mm512_or_si512(s0, s1), _mm512_or_si512(s2, s3));
         _mm256_storeu_si256((__m256i *)seed,
-            _mm256_or_si256(_mm256_or_si256(s0, s1), _mm256_or_si256(s2, s3)));
+            _mm256_or_si256(_mm512_castsi512_si256(acc),
+                            _mm512_extracti64x4_epi64(acc, 1)));
+    }
 #else
     for (int w = 0; w < VEC_WORDS; w += 8) {
         int n = VEC_WORDS - w < 8 ? VEC_WORDS - w : 8;

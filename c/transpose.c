@@ -179,7 +179,9 @@ static void full_stream_avx2(RefSet *restrict refs)
     }
 }
 
-/* Full 64x64 tile transpose via GFNI affine + AVX-512 VBMI + qword scatter. */
+/* Full 64x64 tile transpose via GFNI affine + AVX-512 VBMI.
+ * Avoids microcoded vpscatterqq by staging up to 8 row-word tiles in a 4 KB
+ * L1-resident scratch buffer and writing full-width contiguous 512-bit stores. */
 __attribute__((target("gfni,avx512f,avx512bw,avx512vbmi"), noinline))
 static void full_gfni(RefSet *restrict refs)
 {
@@ -189,39 +191,86 @@ static void full_gfni(RefSet *restrict refs)
         60,52,44,36,28,20,12,4, 61,53,45,37,29,21,13,5,
         62,54,46,38,30,22,14,6, 63,55,47,39,31,23,15,7
     };
+    static const int col_off[8] = { 0, 1, 16, 17, 32, 33, 48, 49 };
     const __m512i index = _mm512_loadu_si512(packing);
     const __m512i basis = _mm512_set1_epi64(0x8040201008040201ULL);
-    const __m512i offsets = _mm512_setr_epi64(0, W, 16 * W, 17 * W, 32 * W, 33 * W, 48 * W, 49 * W);
+    _Alignas(64) uint64_t tile[8][64];
 
     for (int cw = 0; cw < W; ++cw) {
-        for (int rw = 0; rw < W; ++rw) {
-            __m512i a0 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 0])), 0);
-            __m512i a1 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 8])), 0);
-            __m512i a2 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 16])), 0);
-            __m512i a3 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 24])), 0);
-            __m512i a4 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 32])), 0);
-            __m512i a5 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 40])), 0);
-            __m512i a6 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 48])), 0);
-            __m512i a7 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 56])), 0);
+        for (int rw0 = 0; rw0 < W; rw0 += 8) {
+            int nw = W - rw0 < 8 ? W - rw0 : 8;
+            for (int r = 0; r < nw; ++r) {
+                int rw = rw0 + r;
+                __m512i a0 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 0])), 0);
+                __m512i a1 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 8])), 0);
+                __m512i a2 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 16])), 0);
+                __m512i a3 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 24])), 0);
+                __m512i a4 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 32])), 0);
+                __m512i a5 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 40])), 0);
+                __m512i a6 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 48])), 0);
+                __m512i a7 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 56])), 0);
 
-            __m512i t0 = _mm512_unpacklo_epi8(a0, a1), t1 = _mm512_unpackhi_epi8(a0, a1);
-            __m512i t2 = _mm512_unpacklo_epi8(a2, a3), t3 = _mm512_unpackhi_epi8(a2, a3);
-            __m512i t4 = _mm512_unpacklo_epi8(a4, a5), t5 = _mm512_unpackhi_epi8(a4, a5);
-            __m512i t6 = _mm512_unpacklo_epi8(a6, a7), t7 = _mm512_unpackhi_epi8(a6, a7);
+                __m512i t0 = _mm512_unpacklo_epi8(a0, a1), t1 = _mm512_unpackhi_epi8(a0, a1);
+                __m512i t2 = _mm512_unpacklo_epi8(a2, a3), t3 = _mm512_unpackhi_epi8(a2, a3);
+                __m512i t4 = _mm512_unpacklo_epi8(a4, a5), t5 = _mm512_unpackhi_epi8(a4, a5);
+                __m512i t6 = _mm512_unpacklo_epi8(a6, a7), t7 = _mm512_unpackhi_epi8(a6, a7);
 
-            __m512i u0 = _mm512_unpacklo_epi16(t0, t2), u1 = _mm512_unpackhi_epi16(t0, t2);
-            __m512i u2 = _mm512_unpacklo_epi16(t1, t3), u3 = _mm512_unpackhi_epi16(t1, t3);
-            __m512i u4 = _mm512_unpacklo_epi16(t4, t6), u5 = _mm512_unpackhi_epi16(t4, t6);
-            __m512i u6 = _mm512_unpacklo_epi16(t5, t7), u7 = _mm512_unpackhi_epi16(t5, t7);
+                __m512i u0 = _mm512_unpacklo_epi16(t0, t2), u1 = _mm512_unpackhi_epi16(t0, t2);
+                __m512i u2 = _mm512_unpacklo_epi16(t1, t3), u3 = _mm512_unpackhi_epi16(t1, t3);
+                __m512i u4 = _mm512_unpacklo_epi16(t4, t6), u5 = _mm512_unpackhi_epi16(t4, t6);
+                __m512i u6 = _mm512_unpacklo_epi16(t5, t7), u7 = _mm512_unpackhi_epi16(t5, t7);
 
-            _mm512_i64scatter_epi64(&refs[cw * 64 +  0][rw], offsets, _mm512_unpacklo_epi32(u0, u4), 8);
-            _mm512_i64scatter_epi64(&refs[cw * 64 +  2][rw], offsets, _mm512_unpackhi_epi32(u0, u4), 8);
-            _mm512_i64scatter_epi64(&refs[cw * 64 +  4][rw], offsets, _mm512_unpacklo_epi32(u1, u5), 8);
-            _mm512_i64scatter_epi64(&refs[cw * 64 +  6][rw], offsets, _mm512_unpackhi_epi32(u1, u5), 8);
-            _mm512_i64scatter_epi64(&refs[cw * 64 +  8][rw], offsets, _mm512_unpacklo_epi32(u2, u6), 8);
-            _mm512_i64scatter_epi64(&refs[cw * 64 + 10][rw], offsets, _mm512_unpackhi_epi32(u2, u6), 8);
-            _mm512_i64scatter_epi64(&refs[cw * 64 + 12][rw], offsets, _mm512_unpacklo_epi32(u3, u7), 8);
-            _mm512_i64scatter_epi64(&refs[cw * 64 + 14][rw], offsets, _mm512_unpackhi_epi32(u3, u7), 8);
+                _mm512_store_si512(&tile[r][ 0], _mm512_unpacklo_epi32(u0, u4));
+                _mm512_store_si512(&tile[r][ 8], _mm512_unpackhi_epi32(u0, u4));
+                _mm512_store_si512(&tile[r][16], _mm512_unpacklo_epi32(u1, u5));
+                _mm512_store_si512(&tile[r][24], _mm512_unpackhi_epi32(u1, u5));
+                _mm512_store_si512(&tile[r][32], _mm512_unpacklo_epi32(u2, u6));
+                _mm512_store_si512(&tile[r][40], _mm512_unpackhi_epi32(u2, u6));
+                _mm512_store_si512(&tile[r][48], _mm512_unpacklo_epi32(u3, u7));
+                _mm512_store_si512(&tile[r][56], _mm512_unpackhi_epi32(u3, u7));
+            }
+#if W == 4
+            (void)col_off;
+            for (int k = 0; k < 8; ++k) {
+                __m512i a0 = _mm512_load_si512(&tile[0][k * 8]);
+                __m512i a1 = _mm512_load_si512(&tile[1][k * 8]);
+                __m512i a2 = _mm512_load_si512(&tile[2][k * 8]);
+                __m512i a3 = _mm512_load_si512(&tile[3][k * 8]);
+                __m512i b0 = _mm512_unpacklo_epi64(a0, a1), b1 = _mm512_unpackhi_epi64(a0, a1);
+                __m512i b2 = _mm512_unpacklo_epi64(a2, a3), b3 = _mm512_unpackhi_epi64(a2, a3);
+                __m512i c0 = _mm512_shuffle_i64x2(b0, b2, 0x88);
+                __m512i c1 = _mm512_shuffle_i64x2(b1, b3, 0x88);
+                __m512i c2 = _mm512_shuffle_i64x2(b0, b2, 0xdd);
+                __m512i c3 = _mm512_shuffle_i64x2(b1, b3, 0xdd);
+                _mm512_storeu_si512(&refs[cw * 64 + 2 * k +  0][0], _mm512_shuffle_i64x2(c0, c1, 0x88));
+                _mm512_storeu_si512(&refs[cw * 64 + 2 * k + 32][0], _mm512_shuffle_i64x2(c0, c1, 0xdd));
+                _mm512_storeu_si512(&refs[cw * 64 + 2 * k + 16][0], _mm512_shuffle_i64x2(c2, c3, 0x88));
+                _mm512_storeu_si512(&refs[cw * 64 + 2 * k + 48][0], _mm512_shuffle_i64x2(c2, c3, 0xdd));
+            }
+#else
+            __mmask8 smask = (__mmask8)((1u << nw) - 1);
+            for (int k = 0; k < 8; ++k) {
+                __m512i a[8], b[8], c[8], out[8];
+                for (int r = 0; r < 8; ++r)
+                    a[r] = r < nw ? _mm512_load_si512(&tile[r][k * 8]) : _mm512_setzero_si512();
+                for (int j = 0; j < 4; ++j) {
+                    b[2 * j]     = _mm512_unpacklo_epi64(a[2 * j], a[2 * j + 1]);
+                    b[2 * j + 1] = _mm512_unpackhi_epi64(a[2 * j], a[2 * j + 1]);
+                }
+                for (int j = 0; j < 2; ++j) {
+                    c[4 * j + 0] = _mm512_shuffle_i64x2(b[4 * j],     b[4 * j + 2], 0x88);
+                    c[4 * j + 1] = _mm512_shuffle_i64x2(b[4 * j + 1], b[4 * j + 3], 0x88);
+                    c[4 * j + 2] = _mm512_shuffle_i64x2(b[4 * j],     b[4 * j + 2], 0xdd);
+                    c[4 * j + 3] = _mm512_shuffle_i64x2(b[4 * j + 1], b[4 * j + 3], 0xdd);
+                }
+                for (int j = 0; j < 4; ++j) {
+                    out[j]     = _mm512_shuffle_i64x2(c[j], c[j + 4], 0x88);
+                    out[j + 4] = _mm512_shuffle_i64x2(c[j], c[j + 4], 0xdd);
+                }
+                for (int lane = 0; lane < 8; ++lane)
+                    _mm512_mask_storeu_epi64(&refs[cw * 64 + 2 * k + col_off[lane]][rw0], smask, out[lane]);
+            }
+#endif
         }
     }
 }

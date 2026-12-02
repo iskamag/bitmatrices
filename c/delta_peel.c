@@ -113,7 +113,7 @@ static int delta_peel_avx512(uint64_t *restrict out,
         return 0;
     }
 
-    peel_pass_avx512(next, delta, seen, 0);
+    peel_pass_avx512_impl(next, delta, seen, 0);
     uint64_t any = 0;
     for (int w = 0; w < ACTIVE_WORDS; w++) {
         frontier[w] = next[w] & ~seen[w];
@@ -129,7 +129,7 @@ static int delta_peel_avx512(uint64_t *restrict out,
         passes++;
         if (full == UINT64_MAX)
             break;
-        peel_pass_avx512(next, mat, frontier, 0);
+        peel_pass_avx512_impl(next, mat, frontier, 0);
         any = 0;
         for (int w = 0; w < ACTIVE_WORDS; w++) {
             frontier[w] = next[w] & ~seen[w];

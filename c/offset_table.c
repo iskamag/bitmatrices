@@ -122,12 +122,13 @@ static inline int avx512_offset_available(void)
 {
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx512f") &&
+           __builtin_cpu_supports("avx512vl") &&
            __builtin_cpu_supports("avx512bw") &&
            __builtin_cpu_supports("avx512bitalg") &&
            __builtin_cpu_supports("popcnt");
 }
 
-__attribute__((target("avx512f,avx512bw,avx512bitalg,popcnt"), noinline))
+__attribute__((target("avx512f,avx512vl,avx512bw,avx512bitalg,popcnt"), noinline))
 static void compute_offset_table_avx512(uint16_t *restrict out,
                                         const uint64_t *restrict live)
 {
@@ -148,18 +149,11 @@ static void compute_offset_table_avx512(uint16_t *restrict out,
             base = 0;
         }
         uint64_t d = ~live[w];
-#if NUM_BITS == 256
         __m512i broadcast = _mm512_set1_epi64((long long)d);
         uint64_t v = (uint64_t)_mm_cvtsi128_si64(
-            _mm512_castsi512_si128(_mm512_popcnt_epi8(broadcast)));
-        __m512i bits = _mm512_shuffle_epi8(broadcast, sh);
-#else
-        uint64_t v = d - ((d >> 1) & 0x5555555555555555ULL);
-        v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
-        v = (v + (v >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
-        __m512i bits = _mm512_shuffle_epi8(_mm512_set1_epi64((long long)d), sh);
-#endif
+            _mm_popcnt_epi8(_mm512_castsi512_si128(broadcast)));
         uint64_t prefix = ((v << 8) + base) * 0x0101010101010101ULL;
+        __m512i bits = _mm512_shuffle_epi8(broadcast, sh);
         __m512i pre = _mm512_shuffle_epi8(_mm512_set1_epi64((long long)prefix), sh);
         __m512i counts = _mm512_add_epi8(pre, _mm512_popcnt_epi8(_mm512_and_si512(bits, lower)));
         __m512i b = _mm512_set1_epi16((short)blockbase);
