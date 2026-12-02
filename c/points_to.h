@@ -14,7 +14,7 @@ typedef uint64_t RefSet[ACTIVE_WORDS];
 
 static uint64_t pt[VEC_WORDS][NUM_BITS] __attribute__((aligned(32)));
 
-static void build_graph_wm(uint64_t matrix[VEC_WORDS][NUM_BITS])
+static inline void build_graph_wm(uint64_t matrix[VEC_WORDS][NUM_BITS])
 {
     for (int i = 0; i < NUM_BITS; i++) {
         int range = i + 1;
@@ -32,7 +32,7 @@ static void build_graph_wm(uint64_t matrix[VEC_WORDS][NUM_BITS])
     }
 }
 
-static void mark_root_wm(uint64_t matrix[VEC_WORDS][NUM_BITS])
+static inline void mark_root_wm(uint64_t matrix[VEC_WORDS][NUM_BITS])
 {
     int root = NUM_BITS - 1;
     int w    = root >> 6;
@@ -41,7 +41,7 @@ static void mark_root_wm(uint64_t matrix[VEC_WORDS][NUM_BITS])
         matrix[w][i] |= 1ULL << b;
 }
 
-static void build_points_to_matrix(void)
+static inline void build_points_to_matrix(void)
 {
     for (int i = 0; i < NUM_BITS; i++) {
         int range = i + 1;

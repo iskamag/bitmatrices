@@ -46,7 +46,7 @@
 #endif
 
 
-static void print_bits(const uint64_t *words, int nbits)
+static inline void print_bits(const uint64_t *words, int nbits)
 {
     for (int i = 0; i < nbits; i++)
         putchar(((words[i >> 6] >> (i & 63)) & 1) ? '-' : '.');

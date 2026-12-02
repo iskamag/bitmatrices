@@ -2,6 +2,11 @@
  *
  * Shared core of the live-set (vertical peel) experiments: the Vector
  * shape, the dense per-word peel pass, and the small word helpers.
+ * The peel masks the identity diagonal: bit i of row i is metadata
+ * ("diagonal-as-storage"), not a reference, so a self-loop can never
+ * sustain liveness.  The per-row masks are a 256-entry stripe: the mask
+ * of row i depends only on (i >> 6) & 3 and i & 63, so it is periodic
+ * with period 256 and the table stays 8 KB no matter the matrix size.
  * Live-set family: bitvectors, bitvectors_nodiag, delta_peel, peel_space.
  */
 #ifndef PEEL_H
@@ -18,36 +23,227 @@ typedef union {
     uint64_t word[VEC_REGS * 4];
 } Vector;
 
+/* save the identity bits as a standalone bitset: the metadata payload */
+static inline void extract_diagonal(uint64_t *restrict diag,
+                                    const Vector *restrict vecs)
+{
+    for (int j = 0; j < ACTIVE_WORDS; j++)
+        diag[j] = 0;
+    for (int i = 0; i < NUM_BITS; i++)
+        diag[i >> 6] |= vecs[i].word[i >> 6] & (1ULL << (i & 63));
+}
+
+/* stripe[i & 255] clears bit (i & 63) of 64-bit lane (i >> 6) & 3: the
+ * own-bit mask of row i and, by periodicity, of row i + 256 */
+static __m256i diag_mask_stripe[256];
+
+/* AVX-512 only: lane k of entry k holds a single 1.  Shifted by a row's
+ * own-bit index it yields the one-hot to clear, so the AVX-512 masked
+ * pass needs no table load (Zen 4 shifts are native 256-bit; Zen 2's
+ * double-pumped shifts lost to the stripe load, see git history) */
+static const union { __m256i reg; uint64_t word[4]; } lane_onehot[4] = {
+    { .word = { 1, 0, 0, 0 } },
+    { .word = { 0, 1, 0, 0 } },
+    { .word = { 0, 0, 1, 0 } },
+    { .word = { 0, 0, 0, 1 } },
+};
+
+static inline void ensure_diag_masks(void)
+{
+    static int filled = 0;
+    if (filled)
+        return;
+    filled = 1;
+    union { __m256i v; uint64_t w[4]; } m;
+    for (int j = 0; j < 256; j++) {
+        for (int k = 0; k < 4; k++)
+            m.w[k] = ~0ULL;
+        m.w[(j >> 6) & 3] &= ~(1ULL << (j & 63));
+        diag_mask_stripe[j] = m.v;
+    }
+}
+
 /* ------------------------------------------------------------------ */
-/*  one peel pass: acc = OR of the rows selected by `active`           */
+/*  dense fast path: OR 64 contiguous rows into one accumulator        */
+/*  register, 4 interleaved chains to hide the 3-cycle vpor latency   */
 /* ------------------------------------------------------------------ */
-#define DENSE_PASS(acc, block)                                          \
+#define DENSE_PASS_R(acc, block, R)                                    \
     do {                                                                \
-        for (int _r = 0; _r < VEC_REGS; _r++) {                         \
-            __m256i t0 = _mm256_setzero_si256();                       \
-            __m256i t1 = _mm256_setzero_si256();                       \
-            __m256i t2 = _mm256_setzero_si256();                       \
-            __m256i t3 = _mm256_setzero_si256();                       \
-            for (int _i = 0; _i < VECTORS_PER_WORD; _i += 8) {          \
-                t0 = _mm256_or_si256(t0, (block)[_i+0].reg[_r]);        \
-                t1 = _mm256_or_si256(t1, (block)[_i+1].reg[_r]);        \
-                t2 = _mm256_or_si256(t2, (block)[_i+2].reg[_r]);        \
-                t3 = _mm256_or_si256(t3, (block)[_i+3].reg[_r]);        \
-                t0 = _mm256_or_si256(t0, (block)[_i+4].reg[_r]);        \
-                t1 = _mm256_or_si256(t1, (block)[_i+5].reg[_r]);        \
-                t2 = _mm256_or_si256(t2, (block)[_i+6].reg[_r]);        \
-                t3 = _mm256_or_si256(t3, (block)[_i+7].reg[_r]);        \
-            }                                                           \
-            acc[_r] = _mm256_or_si256(acc[_r],                          \
-                  _mm256_or_si256(                                     \
-                      _mm256_or_si256(t0, t1),                          \
-                      _mm256_or_si256(t2, t3)));                         \
+        __m256i t0 = _mm256_setzero_si256();                           \
+        __m256i t1 = _mm256_setzero_si256();                           \
+        __m256i t2 = _mm256_setzero_si256();                           \
+        __m256i t3 = _mm256_setzero_si256();                           \
+        for (int _i = 0; _i < VECTORS_PER_WORD; _i += 8) {              \
+            t0 = _mm256_or_si256(t0, (block)[_i+0].reg[R]);            \
+            t1 = _mm256_or_si256(t1, (block)[_i+1].reg[R]);            \
+            t2 = _mm256_or_si256(t2, (block)[_i+2].reg[R]);            \
+            t3 = _mm256_or_si256(t3, (block)[_i+3].reg[R]);            \
+            t0 = _mm256_or_si256(t0, (block)[_i+4].reg[R]);            \
+            t1 = _mm256_or_si256(t1, (block)[_i+5].reg[R]);            \
+            t2 = _mm256_or_si256(t2, (block)[_i+6].reg[R]);            \
+            t3 = _mm256_or_si256(t3, (block)[_i+7].reg[R]);            \
         }                                                               \
+        (acc)[R] = _mm256_or_si256((acc)[R],                            \
+              _mm256_or_si256(                                         \
+                  _mm256_or_si256(t0, t1),                              \
+                  _mm256_or_si256(t2, t3)));                             \
     } while (0)
 
+/* acc |= row & own-bit mask: one op on AVX-512 (ternlog a|b&~c, the
+ * third argument is the shifted one-hot), the AND+OR pair elsewhere */
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+#define OR_MASK_INTO(acc, rowv, ownbit) \
+    _mm256_ternarylogic_epi32((acc), (rowv), (ownbit), 0xF4)
+#else
+#define OR_MASK_INTO(acc, rowv, ownbit) \
+    _mm256_or_si256((acc), _mm256_and_si256((rowv), (ownbit)))
+#endif
+
+/* the dense unroll shifts by a compile-time row index on AVX-512, so
+ * the masks cost no loads there; elsewhere the stripe entry is indexed */
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+#define OWN_BIT_MASK(masksrc, i) _mm256_slli_epi64((masksrc), (i))
+#else
+#define OWN_BIT_MASK(masksrc, i) ((masksrc)[i])
+#endif
+
+/* sparse rows of one word with register DR carrying the mask: DR is a
+ * compile-time constant here, so the per-register branch folds away and
+ * only the diagonal register pays the shift (the word-level switch on
+ * dr keeps the dispatch out of the row loop) */
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+#define SPARSE_WORD(DR)                                                  \
+    do {                                                                \
+        const __m256i hot = lane_onehot[w & 3].reg;                     \
+        while (a) {                                                     \
+            int b = __builtin_ctzll(a);                                 \
+            a &= a - 1;                                                 \
+            __m128i cnt = _mm_cvtsi64_si128(b);                         \
+            for (int r = 0; r < VEC_REGS; r++) {                        \
+                if (r == DR)                                            \
+                    acc[r] = OR_MASK_INTO(acc[r], block[b].reg[r],      \
+                                          _mm256_sll_epi64(hot, cnt));  \
+                else                                                    \
+                    acc[r] = _mm256_or_si256(acc[r], block[b].reg[r]);  \
+            }                                                           \
+        }                                                               \
+    } while (0)
+#endif
+
+/* same for one register, each row AND-ed with its own-bit mask.
+ * masking must happen per row -- clearing the diagonal of the
+ * accumulator afterwards would also drop genuine references to
+ * self-looping objects */
+#define DENSE_PASS_MASKED_R(acc, block, masksrc, R)                     \
+    do {                                                                \
+        __m256i t0 = _mm256_setzero_si256();                           \
+        __m256i t1 = _mm256_setzero_si256();                           \
+        __m256i t2 = _mm256_setzero_si256();                           \
+        __m256i t3 = _mm256_setzero_si256();                           \
+        for (int _i = 0; _i < VECTORS_PER_WORD; _i += 8) {              \
+            t0 = OR_MASK_INTO(t0, (block)[_i+0].reg[R], OWN_BIT_MASK(masksrc, _i+0)); \
+            t1 = OR_MASK_INTO(t1, (block)[_i+1].reg[R], OWN_BIT_MASK(masksrc, _i+1)); \
+            t2 = OR_MASK_INTO(t2, (block)[_i+2].reg[R], OWN_BIT_MASK(masksrc, _i+2)); \
+            t3 = OR_MASK_INTO(t3, (block)[_i+3].reg[R], OWN_BIT_MASK(masksrc, _i+3)); \
+            t0 = OR_MASK_INTO(t0, (block)[_i+4].reg[R], OWN_BIT_MASK(masksrc, _i+4)); \
+            t1 = OR_MASK_INTO(t1, (block)[_i+5].reg[R], OWN_BIT_MASK(masksrc, _i+5)); \
+            t2 = OR_MASK_INTO(t2, (block)[_i+6].reg[R], OWN_BIT_MASK(masksrc, _i+6)); \
+            t3 = OR_MASK_INTO(t3, (block)[_i+7].reg[R], OWN_BIT_MASK(masksrc, _i+7)); \
+        }                                                               \
+        (acc)[R] = _mm256_or_si256((acc)[R],                            \
+              _mm256_or_si256(                                         \
+                  _mm256_or_si256(t0, t1),                              \
+                  _mm256_or_si256(t2, t3)));                             \
+    } while (0)
+
+/* whole-word dense pass: all registers, no masking */
+#define DENSE_PASS(acc, block)                                          \
+    do {                                                                \
+        for (int _r = 0; _r < VEC_REGS; _r++)                            \
+            DENSE_PASS_R(acc, block, _r);                              \
+    } while (0)
+
+/* one masked peel pass: acc = OR of the rows selected by `active`,
+ * each with its own identity bit excluded */
 static inline void peel_pass(__m256i acc[VEC_REGS],
                              const Vector *restrict vecs,
                              const uint64_t active[ACTIVE_WORDS])
+{
+    ensure_diag_masks();
+
+    for (int r = 0; r < VEC_REGS; r++)
+        acc[r] = _mm256_setzero_si256();
+
+    for (int w = 0; w < ACTIVE_WORDS; w++) {
+        uint64_t a = active[w];
+        if (a == 0)
+            continue;
+        const Vector *block = vecs + w * VECTORS_PER_WORD;
+        /* the rows of this block keep their diagonal bits in row word
+           w, lane (w & 3) of reg (w >> 2) */
+        int dr = w >> 2;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+        /* uniform masking: own[dr] is the one-hot lane vector, the other
+           registers hold zero -- a zero shifted degenerates the ternlog
+           to a plain OR, so every register runs the same branch-free
+           code and no dr test survives to runtime */
+        __m256i own[VEC_REGS];
+        for (int r = 0; r < VEC_REGS; r++)
+            own[r] = _mm256_setzero_si256();
+        own[dr] = lane_onehot[w & 3].reg;
+
+        if (a == ~0ULL) {
+            for (int r = 0; r < VEC_REGS; r++)
+                DENSE_PASS_MASKED_R(acc, block, own[r], r);
+        } else {
+#if VEC_REGS <= 4
+            switch (dr) {
+            case 0: SPARSE_WORD(0); break;
+            case 1: SPARSE_WORD(1); break;
+            case 2: SPARSE_WORD(2); break;
+            case 3: SPARSE_WORD(3); break;
+            }
+#else
+            while (a) {
+                int b = __builtin_ctzll(a);
+                a &= a - 1;
+                __m128i cnt = _mm_cvtsi64_si128(b);
+                for (int r = 0; r < VEC_REGS; r++)
+                    acc[r] = OR_MASK_INTO(acc[r], block[b].reg[r],
+                                          _mm256_sll_epi64(own[r], cnt));
+            }
+#endif
+        }
+#else
+        const __m256i *masksrc = diag_mask_stripe + (w & 3) * VECTORS_PER_WORD;
+        if (a == ~0ULL) {
+            for (int r = 0; r < VEC_REGS; r++) {
+                if (r == dr)
+                    DENSE_PASS_MASKED_R(acc, block, masksrc, r);
+                else
+                    DENSE_PASS_R(acc, block, r);
+            }
+        } else {
+            while (a) {
+                int b = __builtin_ctzll(a);
+                a &= a - 1;
+                for (int r = 0; r < dr; r++)
+                    acc[r] = _mm256_or_si256(acc[r], block[b].reg[r]);
+                acc[dr] = OR_MASK_INTO(acc[dr], block[b].reg[dr], masksrc[b]);
+                for (int r = dr + 1; r < VEC_REGS; r++)
+                    acc[r] = _mm256_or_si256(acc[r],
+                                          block[b].reg[r]);
+            }
+        }
+#endif
+    }
+}
+
+/* baseline pass without diagonal masking: the identity bits count as
+ * references; used only to measure the false-live self-loops cause */
+static inline void peel_pass_raw(__m256i acc[VEC_REGS],
+                                 const Vector *restrict vecs,
+                                 const uint64_t active[ACTIVE_WORDS])
 {
     for (int r = 0; r < VEC_REGS; r++)
         acc[r] = _mm256_setzero_si256();
@@ -70,8 +266,10 @@ static inline void peel_pass(__m256i acc[VEC_REGS],
     }
 }
 
-/* iterate peel passes from all-alive; out = live set after `passes` */
-__attribute__((noinline))
+/* iterate peel passes from all-alive; out = live set after `passes`.
+ * The identity diagonal is masked: those bits are metadata and a
+ * self-loop cannot keep an otherwise-unreachable object alive. */
+__attribute__((noinline, unused))
 static void compute_live_set(Vector *restrict out,
                              const Vector *restrict vecs,
                              int passes)
@@ -90,7 +288,166 @@ static void compute_live_set(Vector *restrict out,
     }
 }
 
-static int popcount_words(const uint64_t *w, int n)
+/* same iteration with the identity diagonal counted as a reference
+ * (baseline only -- see bitvectors_nodiag) */
+__attribute__((noinline, unused))
+static void compute_live_set_raw(Vector *restrict out,
+                                 const Vector *restrict vecs,
+                                 int passes)
+{
+    uint64_t active[ACTIVE_WORDS];
+    for (int j = 0; j < ACTIVE_WORDS; j++)
+        active[j] = ~0ULL;
+
+    for (int p = 0; p < passes; p++) {
+        __m256i acc[VEC_REGS];
+        peel_pass_raw(acc, vecs, active);
+        for (int r = 0; r < VEC_REGS; r++)
+            out->reg[r] = acc[r];
+        for (int j = 0; j < ACTIVE_WORDS; j++)
+            active[j] &= out->word[j];
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Runtime-dispatched AVX-512 vertical peel (shared by C kernels)     */
+/* ------------------------------------------------------------------ */
+#define PEEL512_TARGET __attribute__((target("avx2,avx512f,avx512vl")))
+
+static inline int peel512_available(void)
+{
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") &&
+           __builtin_cpu_supports("avx512f") &&
+           __builtin_cpu_supports("avx512vl");
+}
+
+/* One AVX-512 peel pass (GPR-driven active words, 512-bit ZMM or 256-bit VL
+ * when ACTIVE_WORDS <= 4).  Fused VPTERNLOG 0xF4 masks the diagonal bit. */
+PEEL512_TARGET __attribute__((noinline, unused))
+static void peel_pass_avx512(uint64_t *restrict out,
+                             const Vector *restrict vecs,
+                             const uint64_t *restrict selected,
+                             int mask_diagonal)
+{
+#if ACTIVE_WORDS <= 4
+    const __mmask8 valid = (__mmask8)((1u << ACTIVE_WORDS) - 1);
+    __m256i acc = _mm256_setzero_si256();
+    for (int w = 0; w < ACTIVE_WORDS; w++) {
+        uint64_t a = selected[w];
+        if (!a)
+            continue;
+        const Vector *block = vecs + (size_t)w * VECTORS_PER_WORD;
+        __m256i hot = _mm256_maskz_set1_epi64(mask_diagonal ? (__mmask8)(1u << w) : 0, 1);
+        if (a == UINT64_MAX) {
+            __m256i t0 = _mm256_setzero_si256(), t1 = t0, t2 = t0, t3 = t0;
+            for (int b = 0; b < VECTORS_PER_WORD; b += 4) {
+#define P512_VL(T, K) do {                                                        \
+    __m256i _v = _mm256_maskz_loadu_epi64(valid, block[b + (K)].word);            \
+    (T) = mask_diagonal                                                           \
+        ? _mm256_ternarylogic_epi64((T), _v, _mm256_sll_epi64(hot, _mm_cvtsi64_si128(b + (K))), 0xf4) \
+        : _mm256_or_si256((T), _v);                                               \
+} while (0)
+                P512_VL(t0, 0); P512_VL(t1, 1); P512_VL(t2, 2); P512_VL(t3, 3);
+#undef P512_VL
+            }
+            acc = _mm256_or_si256(acc, _mm256_or_si256(
+                _mm256_or_si256(t0, t1), _mm256_or_si256(t2, t3)));
+        } else {
+            while (a) {
+                int b = __builtin_ctzll(a);
+                a &= a - 1;
+                __m256i v = _mm256_maskz_loadu_epi64(valid, block[b].word);
+                acc = mask_diagonal
+                    ? _mm256_ternarylogic_epi64(acc, v, _mm256_sll_epi64(hot, _mm_cvtsi64_si128(b)), 0xf4)
+                    : _mm256_or_si256(acc, v);
+            }
+        }
+    }
+    _mm256_mask_storeu_epi64(out, valid, acc);
+#else
+    for (int r = 0; r < ACTIVE_WORDS; r += 8) {
+        int n = ACTIVE_WORDS - r < 8 ? ACTIVE_WORDS - r : 8;
+        __mmask8 valid = (__mmask8)((1u << n) - 1);
+        __m512i acc = _mm512_setzero_si512();
+        for (int w = 0; w < ACTIVE_WORDS; w++) {
+            uint64_t a = selected[w];
+            if (!a)
+                continue;
+            const Vector *block = vecs + (size_t)w * VECTORS_PER_WORD;
+            __m512i hot = _mm512_maskz_set1_epi64(
+                mask_diagonal && w >= r && w < r + 8 ? (__mmask8)(1u << (w - r)) : 0, 1);
+            if (a == UINT64_MAX) {
+                __m512i t0 = _mm512_setzero_si512(), t1 = t0, t2 = t0, t3 = t0;
+                for (int b = 0; b < VECTORS_PER_WORD; b += 4) {
+#define P512_ZMM(T, K) do {                                                       \
+    __m512i _v = _mm512_maskz_loadu_epi64(valid, block[b + (K)].word + r);        \
+    (T) = mask_diagonal                                                           \
+        ? _mm512_ternarylogic_epi64((T), _v, _mm512_sll_epi64(hot, _mm_cvtsi64_si128(b + (K))), 0xf4) \
+        : _mm512_or_si512((T), _v);                                               \
+} while (0)
+                    P512_ZMM(t0, 0); P512_ZMM(t1, 1); P512_ZMM(t2, 2); P512_ZMM(t3, 3);
+#undef P512_ZMM
+                }
+                acc = _mm512_or_si512(acc, _mm512_or_si512(
+                    _mm512_or_si512(t0, t1), _mm512_or_si512(t2, t3)));
+            } else {
+                while (a) {
+                    int b = __builtin_ctzll(a);
+                    a &= a - 1;
+                    __m512i v = _mm512_maskz_loadu_epi64(valid, block[b].word + r);
+                    acc = mask_diagonal
+                        ? _mm512_ternarylogic_epi64(acc, v, _mm512_sll_epi64(hot, _mm_cvtsi64_si128(b)), 0xf4)
+                        : _mm512_or_si512(acc, v);
+                }
+            }
+        }
+        _mm512_mask_storeu_epi64(out + r, valid, acc);
+    }
+#endif
+}
+
+/* Seeded synchronous AVX-512 peel with exact fixedpoint termination. */
+PEEL512_TARGET __attribute__((noinline, unused))
+static void compute_live_set_avx512_from(uint64_t *restrict out,
+                                         const Vector *restrict vecs,
+                                         const uint64_t *restrict initial,
+                                         int passes,
+                                         int mask_diagonal)
+{
+    uint64_t active[ACTIVE_WORDS], next[ACTIVE_WORDS];
+    for (int w = 0; w < ACTIVE_WORDS; w++)
+        active[w] = initial[w];
+    for (int p = 0; p < passes; p++) {
+        peel_pass_avx512(next, vecs, active, mask_diagonal);
+        uint64_t changed = 0;
+        for (int w = 0; w < ACTIVE_WORDS; w++) {
+            next[w] &= active[w];
+            changed |= next[w] ^ active[w];
+            active[w] = next[w];
+        }
+        if (!changed)
+            break;
+    }
+    for (int w = 0; w < ACTIVE_WORDS; w++)
+        out[w] = active[w];
+}
+
+PEEL512_TARGET __attribute__((noinline, unused))
+static void compute_live_set_avx512(Vector *restrict out,
+                                    const Vector *restrict vecs,
+                                    int passes,
+                                    int mask_diagonal)
+{
+    uint64_t initial[ACTIVE_WORDS];
+    for (int w = 0; w < ACTIVE_WORDS; w++)
+        initial[w] = UINT64_MAX;
+    for (int w = ACTIVE_WORDS; w < ROW_WORDS; w++)
+        out->word[w] = 0;
+    compute_live_set_avx512_from(out->word, vecs, initial, passes, mask_diagonal);
+}
+
+static inline int popcount_words(const uint64_t *w, int n)
 {
     int c = 0;
     for (int i = 0; i < n; i++)
@@ -98,21 +455,21 @@ static int popcount_words(const uint64_t *w, int n)
     return c;
 }
 
-static int words_equal(const uint64_t *a, const uint64_t *b, int n)
+static inline int words_equal(const uint64_t *a, const uint64_t *b, int n)
 {
     for (int i = 0; i < n; i++)
         if (a[i] != b[i]) return 0;
     return 1;
 }
 
-static void copy_words(uint64_t *dst, const uint64_t *src, int n)
+static inline void copy_words(uint64_t *dst, const uint64_t *src, int n)
 {
     for (int i = 0; i < n; i++)
         dst[i] = src[i];
 }
 
 /* random reference graph: object i references SET_BITS lower objects */
-static void build_graph(Vector *vectors)
+static inline void build_graph(Vector *vectors)
 {
     for (int i = 0; i < NUM_BITS; i++) {
         int range = i + 1;
@@ -134,7 +491,7 @@ static void build_graph(Vector *vectors)
 /* ------------------------------------------------------------------ */
 /*  mark object N-1 as root: alive in every row of the graph           */
 /* ------------------------------------------------------------------ */
-static void mark_root_rows(Vector *vectors)
+static inline void mark_root_rows(Vector *vectors)
 {
     int root = NUM_BITS - 1;
     int w    = root >> 6;

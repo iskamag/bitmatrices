@@ -90,6 +90,23 @@ int main(void)
   }
   clock_gettime(CLOCK_MONOTONIC, &live_t1);
 
+  int have_avx512 = peel512_available();
+  double live512_sec = 0.0;
+  int ok_avx512 = 1;
+  if (have_avx512) {
+    static Vector result512;
+    struct timespec t512_0, t512_1;
+    clock_gettime(CLOCK_MONOTONIC, &t512_0);
+    for (int run = 0; run < RUNS; run++) {
+      compute_live_set_avx512(&result512, vectors, PASSES, 1);
+      asm volatile("" : : "m"(result512) : "memory");
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t512_1);
+    live512_sec = (t512_1.tv_sec - t512_0.tv_sec) +
+                  (t512_1.tv_nsec - t512_0.tv_nsec) / 1e9;
+    ok_avx512 = words_equal(result.word, result512.word, ACTIVE_WORDS);
+  }
+
   clock_gettime(CLOCK_MONOTONIC, &offset_t0);
   for (int run = 0; run < RUNS; run++) {
     compute_offset_table(offsets, result.word);
@@ -115,11 +132,19 @@ int main(void)
          "phase", "time(s)", "runs/sec", "ns/run", "ns/pass");
   printf("%-12s %10.3f %12.0f %12.1f %12.1f\n",
          "live set", live_sec, RUNS / live_sec, live_ns_run, live_ns_pass);
+  if (have_avx512) {
+    double ns512 = (live512_sec / RUNS) * 1e9;
+    printf("%-12s %10.3f %12.0f %12.1f %12.1f  [%s]\n",
+           "live avx512", live512_sec, RUNS / live512_sec, ns512, ns512 / PASSES,
+           ok_avx512 ? "PASS" : "FAIL");
+  } else {
+    printf("%-12s %s\n", "live avx512", "SKIP (requires AVX512F+VL)");
+  }
   printf("%-12s %10.3f %12.0f %12.1f %12s\n",
          "offsets", offset_sec, RUNS / offset_sec, offset_ns_run, "-");
   printf("graph size : %.1f KB | peak bandwidth: %.1f GB/s\n", graph_kb, peak_gb_s);
   printf("offset sum : %u\n", offset_sum);
   print_bits(result.word, NUM_BITS);
 
-  return 0;
+  return ok_avx512 ? 0 : 1;
 }

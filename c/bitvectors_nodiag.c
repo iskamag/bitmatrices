@@ -1,17 +1,31 @@
 /* bitvectors_nodiag.c
  *
- * Vertical live-set with the self-reference diagonal cleared before peeling.
+ * Vertical live-set peel that ignores the self-reference diagonal.
  *
- * The points-to bitmatrix can contain self-loops (object i -> object i), either
- * from genuine self-references or, always, the always-alive root (every row has
- * the root bit set, so root -> root).  A self-loop lets an object sustain its
- * own liveness in the peel's greatest-fixpoint: an otherwise-unreachable object
- * that points to itself stays "live".  Clearing the diagonal (bit i of row i)
- * removes these false positives, yielding a tighter, more accurate live set
- * for the same peel cost.  The blog notes diagonals "should be ignored".
+ * The points-to bitmatrix can contain self-loops (object i -> object i),
+ * either from genuine self-references or, always, the always-alive root
+ * (every row has the root bit set, so root -> root).  A self-loop lets an
+ * object sustain its own liveness in the peel's greatest-fixpoint: an
+ * otherwise-unreachable object that points to itself stays "live".  The
+ * blog notes diagonals "should be ignored".
  *
- * This program compares the live set with and without diagonal clearing, and
- * benchmarks the peel.
+ * The diagonal is also storage ("diagonal-as-storage"): bit i of row i
+ * holds per-object metadata, so it must not be cleared destructively.
+ * This program saves the identity bits into a standalone bitset, then
+ * runs the masking peel: every row is OR-ed in with its own diagonal bit
+ * masked off, so self-loops never sustain liveness while the metadata
+ * bits stay untouched in the graph.
+ *
+ * Three peels are compared, all on the same graph:
+ *   - masked: each row AND-ed with its diagonal mask in the pass
+ *   - scratch: diagonal cleared into a scratch copy, raw kernel on it
+ *   - diag (baseline): raw kernel, identity diagonal counted
+ * The scratch peel is bit-identical to the masked one but pays one
+ * clear-copy per graph change instead of the per-pass masking; the
+ * baseline shows the false-live self-loops cause.  Verifications:
+ * masked peel vs a scalar reference on the cleared copy, scratch vs
+ * masked, deterministic diagonal properties, and that the saved
+ * diagonal still matches the graph after peeling.
  *
  * Build: make c   (auto-discovered)
  */
@@ -20,9 +34,8 @@
 
 #include "peel.h"
 
-/* clear bit i of row i for every object (the self-reference diagonal);
- * only valid when the diagonal carries no metadata (see the notes on
- * diagonal-as-storage: metadata requires a masking peel instead) */
+/* clear bit i of row i of a SCRATCH copy only; the live graph keeps its
+ * diagonal (metadata) -- the peel masks it instead of clearing it */
 static void clear_diagonal(Vector *vecs)
 {
     for (int i = 0; i < NUM_BITS; i++) {
@@ -61,44 +74,92 @@ static void scalar_live_set(uint64_t *restrict out, const Vector *restrict vecs,
     }
 }
 
+/* deterministic checks of the diagonal semantics: self-loops sustain
+ * nothing, but a self-looping object referenced by a live object lives */
+static int verify_properties(void)
+{
+    static Vector g[NUM_BITS];
+    Vector out;
+    int ok = 1;
+
+    for (int i = 0; i < NUM_BITS; i++)          /* self-loop on every object */
+        g[i].word[i >> 6] |= 1ULL << (i & 63);
+    mark_root_rows(g);
+
+    compute_live_set(&out, g, NUM_BITS);        /* masked: nothing survives;
+                                                  the root's only in-edge from
+                                                  a live object is gone too */
+    ok = popcount_words(out.word, ACTIVE_WORDS) == 0;
+    compute_live_set_raw(&out, g, NUM_BITS);    /* diagonal counted: the
+                                                  self-loops keep it all */
+    ok = ok && popcount_words(out.word, ACTIVE_WORDS) == NUM_BITS;
+
+    for (int i = 0; i < NUM_BITS; i++)          /* reset, then: root -> t, t -> t */
+        for (int k = 0; k < ROW_WORDS; k++)
+            g[i].word[k] = 0;
+    mark_root_rows(g);
+    int t = NUM_BITS / 2;
+    g[NUM_BITS - 1].word[t >> 6] |= 1ULL << (t & 63);
+    g[t].word[t >> 6] |= 1ULL << (t & 63);
+
+    compute_live_set(&out, g, NUM_BITS);        /* live set = {root, t} */
+    return ok && popcount_words(out.word, ACTIVE_WORDS) == 2;
+}
+
 int main(void)
 {
     srand(time(NULL));
     static Vector vectors[NUM_BITS];
+    static Vector scratch[NUM_BITS];
     static Vector result_diag;
     static Vector result_nodiag;
+    static Vector result_scratch;
+    uint64_t diag_saved[ACTIVE_WORDS];
+    uint64_t diag_after[ACTIVE_WORDS];
     uint64_t ref[VEC_REGS * 4];
 
-        build_graph(vectors);
+    build_graph(vectors);
     mark_root_rows(vectors);
 
-    /* count self-references present on the diagonal */
-    int self_refs = 0;
-    for (int i = 0; i < NUM_BITS; i++) {
-        int w = i >> 6;
-        int b = i & 63;
-        if ((vectors[i].word[w] >> b) & 1)
-            self_refs++;
-    }
+    /* save the identity bits: they are the metadata payload */
+    extract_diagonal(diag_saved, vectors);
+    int self_refs = popcount_words(diag_saved, ACTIVE_WORDS);
 
-    /* live set WITH diagonal (baseline) */
-    compute_live_set(&result_diag, vectors, PASSES);
+    /* baseline: plain peel, identity diagonal counted as alive */
+    compute_live_set_raw(&result_diag, vectors, PASSES);
     int live_diag = popcount_words(result_diag.word, VEC_REGS * 4);
 
-    /* clear diagonal, then peel again */
-    clear_diagonal(vectors);
+    /* masking peel: diagonal ignored, graph left untouched */
     compute_live_set(&result_nodiag, vectors, PASSES);
-
-    /* verify nodiag against scalar reference */
-    scalar_live_set(ref, vectors, PASSES);
-    int ok = 1;
-    for (int k = 0; k < VEC_REGS * 4; k++)
-        if (result_nodiag.word[k] != ref[k]) { ok = 0; break; }
-
     int live_nodiag = popcount_words(result_nodiag.word, VEC_REGS * 4);
+
+    /* scalar reference on a diagonal-cleared scratch copy */
+    copy_words(scratch[0].word, vectors[0].word, NUM_BITS * ROW_WORDS);
+    clear_diagonal(scratch);
+    scalar_live_set(ref, scratch, PASSES);
+    int ok_peel = words_equal(result_nodiag.word, ref, VEC_REGS * 4);
+
+    /* scratch peel: cleared copy + raw kernel must reproduce it */
+    compute_live_set_raw(&result_scratch, scratch, PASSES);
+    ok_peel = ok_peel && words_equal(result_nodiag.word, result_scratch.word, VEC_REGS * 4);
+
+    int have_avx512 = peel512_available();
+    if (have_avx512) {
+        static Vector result_512;
+        compute_live_set_avx512(&result_512, vectors, PASSES, 1);
+        ok_peel = ok_peel && words_equal(result_512.word, ref, ACTIVE_WORDS);
+        compute_live_set_avx512(&result_512, vectors, PASSES, 0);
+        ok_peel = ok_peel && words_equal(result_512.word, result_diag.word, ACTIVE_WORDS);
+    }
+
+    /* the peel must leave the metadata diagonal intact */
+    extract_diagonal(diag_after, vectors);
+    int ok_diag = words_equal(diag_saved, diag_after, ACTIVE_WORDS);
+    int ok_prop = verify_properties();
+
     int false_live = live_diag - live_nodiag;
 
-    /* benchmark the nodiag peel */
+    /* benchmark peels */
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int run = 0; run < RUNS; run++) {
@@ -106,26 +167,82 @@ int main(void)
         asm volatile("" : : "m"(result_nodiag) : "memory");
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
+    double m_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
 
-    double sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double ns_run = (sec / RUNS) * 1e9;
-    double ns_pass = ns_run / PASSES;
+    double m512_sec = 0.0;
+    if (have_avx512) {
+        static Vector result_512;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int run = 0; run < RUNS; run++) {
+            compute_live_set_avx512(&result_512, vectors, PASSES, 1);
+            asm volatile("" : : "m"(result_512) : "memory");
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        m512_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int run = 0; run < RUNS; run++) {
+        compute_live_set_raw(&result_diag, vectors, PASSES);
+        asm volatile("" : : "m"(result_diag) : "memory");
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double r_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+
+    /* scratch peel: full per-cycle cost, clear-copy included */
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int run = 0; run < RUNS; run++) {
+        copy_words(scratch[0].word, vectors[0].word, NUM_BITS * ROW_WORDS);
+        clear_diagonal(scratch);
+        compute_live_set_raw(&result_scratch, scratch, PASSES);
+        asm volatile("" : : "m"(result_scratch) : "memory");
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double s_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+
+    double m_ns_run = (m_sec / RUNS) * 1e9, m_ns_pass = m_ns_run / PASSES;
+    double r_ns_run = (r_sec / RUNS) * 1e9, r_ns_pass = r_ns_run / PASSES;
+    double s_ns_run = (s_sec / RUNS) * 1e9, s_ns_pass = s_ns_run / PASSES;
     double graph_kb = (double)NUM_BITS * sizeof(Vector) / 1024.0;
-    double peak_gbs = (graph_kb * 1024.0 * PASSES * RUNS / sec) / 1e9;
+    double peak_gbs = (graph_kb * 1024.0 * PASSES * RUNS / m_sec) / 1e9;
 
-    printf("bitvectors_nodiag : vertical peel with diagonal cleared\n");
-    printf("%dx%d, %d self-references on diagonal (incl. root)\n",
+    printf("bitvectors_nodiag : masking peel, diagonal saved as metadata\n");
+    printf("%dx%d, %d identity bits on the diagonal (incl. root)\n",
            NUM_BITS, NUM_BITS, self_refs);
     printf("\n");
-    printf("%-14s %10s %12s %12s %12s\n",
+    printf("%-16s %10s %12s %12s %12s\n",
            "phase", "time(s)", "runs/sec", "ns/run", "ns/pass");
-    printf("%-14s %10.3f %12.0f %12.1f %12.1f\n",
-           "peel (nodiag)", sec, RUNS / sec, ns_run, ns_pass);
+    printf("%-16s %10.3f %12.0f %12.1f %12.1f\n",
+           "peel masked", m_sec, RUNS / m_sec, m_ns_run, m_ns_pass);
+    if (have_avx512) {
+        double ns512 = (m512_sec / RUNS) * 1e9;
+        printf("%-16s %10.3f %12.0f %12.1f %12.1f\n",
+               "peel avx512", m512_sec, RUNS / m512_sec, ns512, ns512 / PASSES);
+    } else {
+        printf("%-16s %s\n", "peel avx512", "SKIP (requires AVX512F+VL)");
+    }
+    printf("%-16s %10.3f %12.0f %12.1f %12.1f\n",
+           "peel diag", r_sec, RUNS / r_sec, r_ns_run, r_ns_pass);
+    printf("%-16s %10.3f %12.0f %12.1f %12.1f\n",
+           "peel scratch", s_sec, RUNS / s_sec, s_ns_run, s_ns_pass);
     printf("\n");
-    printf("live set      : %d (with diagonal) -> %d (nodiag)\n", live_diag, live_nodiag);
+    printf("peel scratch = clear-copy + raw peel per cycle; it beats the\n");
+    printf("masking peel only when the cleared copy is reused across cycles\n");
+    printf("(the copy costs more than the per-pass masking spread over the\n");
+    printf("%d passes of one cycle)\n", PASSES);
+    printf("the mask stripe is 8 KB regardless of matrix size; at the\n");
+    printf("canonical 256x256 the whole working set stays in L1\n");
+    printf("\n");
+    printf("live set      : %d (diagonal counted) -> %d (masked)\n",
+           live_diag, live_nodiag);
     printf("false-live    : %d objects kept alive only by self-loops\n", false_live);
-    printf("graph size    : %.1f KB | peak bandwidth: %.1f GB/s\n", graph_kb, peak_gbs);
-    printf("verify        : %s\n", ok ? "PASS" : "FAIL");
+    printf("identity bits : %d saved, %s in the graph after peeling\n",
+           self_refs, ok_diag ? "intact" : "LOST");
+    printf("graph size    : %.1f KB | masked peel bandwidth: %.1f GB/s\n",
+           graph_kb, peak_gbs);
+    printf("verify        : masked+scratch peel %s / diagonal intact %s / properties %s\n",
+           ok_peel ? "PASS" : "FAIL", ok_diag ? "PASS" : "FAIL",
+           ok_prop ? "PASS" : "FAIL");
     print_bits(result_nodiag.word, NUM_BITS);
 
     return 0;
