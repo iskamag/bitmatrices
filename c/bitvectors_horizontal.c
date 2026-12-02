@@ -1,123 +1,234 @@
+/* bitvectors_horizontal.c
+ *
+ * Horizontal pointed-by live-set peel: keep object j alive iff
+ * (refs[j] & active) != 0.  Compares column-wise AVX2 against an
+ * 8-column-tiled AVX-512 kernel (one-time packing outside timing).
+ *
+ * Diagonal bits remain references here (not diagonal-as-storage).
+ */
 #include "config.h"
+#include <string.h>
 
+#define TARGET_BLOCKS (NUM_BITS / 8)
 
-/* ------------------------------------------------------------------ */
-/*  one RefVec = one column of the reference graph (objects that       */
-/*  reference a single target object).  Stored as 256-bit AVX2 chunks. */
-/* ------------------------------------------------------------------ */
-#define REF_REGS       ((ACTIVE_WORDS + 3) / 4)
-#define REF_PAD_WORDS  (REF_REGS * 4)
+typedef uint64_t Column[ACTIVE_WORDS];
+typedef uint64_t Tile[ACTIVE_WORDS][8];
 
-typedef union {
-    __m256i  reg[REF_REGS];
-    uint64_t word[REF_PAD_WORDS];
-} RefVec;
+static Column refs[NUM_BITS];
+static Tile tiles[TARGET_BLOCKS] __attribute__((aligned(64)));
 
-/* ------------------------------------------------------------------ */
-/*  true if any object referencing `ref` is currently alive           */
-/* ------------------------------------------------------------------ */
-static inline int is_alive(const RefVec *ref, const __m256i *act)
+static void pack_columns(void)
 {
-    for (int r = 0; r < REF_REGS; r++) {
-        __m256i t = _mm256_and_si256(ref->reg[r], act[r]);
-        if (!_mm256_testz_si256(t, t))
-            return 1;
-    }
-    return 0;
+    for (int j = 0; j < NUM_BITS; j++)
+        for (int w = 0; w < ACTIVE_WORDS; w++)
+            tiles[j / 8][w][j % 8] = refs[j][w];
 }
 
 /* ------------------------------------------------------------------ */
-/*  horizontal live-set:                                              */
-/*    keep object j alive if (refs[j] & active) != 0                  */
+/*  horizontal live-set (AVX2, column-wise with safe tail)             */
 /* ------------------------------------------------------------------ */
-__attribute__((noinline))
+__attribute__((target("avx2"), noinline))
 static void compute_live_set(uint64_t *restrict active_out,
-                             const RefVec *restrict refs,
+                             const Column *restrict graph,
                              int passes)
 {
     uint64_t active[ACTIVE_WORDS];
     for (int j = 0; j < ACTIVE_WORDS; j++)
-        active[j] = ~0ULL;
+        active[j] = UINT64_MAX;
 
     for (int p = 0; p < passes; p++) {
-        uint64_t new_active[ACTIVE_WORDS] = {0};
+        uint64_t next[ACTIVE_WORDS] = {0};
 
-        __m256i act[REF_REGS];
-        for (int r = 0; r < REF_REGS; r++)
-            act[r] = _mm256_loadu_si256((__m256i *)(active + r * 4));
-
-        for (int w = 0; w < ACTIVE_WORDS; w++) {
-            if (active[w] == 0)
+        for (int dw = 0; dw < ACTIVE_WORDS; dw++) {
+            if (active[dw] == 0)
                 continue;               /* skip 64 dead objects */
 
-            int base = w << 6;
             uint64_t word = 0;
-
             for (int b = 0; b < 64; b++) {
-                int j = base + b;
-                if (j >= NUM_BITS)
-                    break;
-                if (is_alive(&refs[j], act))
-                    word |= (1ULL << b); /* j stays alive */
+                const uint64_t *col = graph[dw * 64 + b];
+                int alive = 0, w = 0;
+                for (; w + 4 <= ACTIVE_WORDS; w += 4) {
+                    __m256i a = _mm256_loadu_si256((const __m256i *)(active + w));
+                    __m256i r = _mm256_loadu_si256((const __m256i *)(col + w));
+                    if (!_mm256_testz_si256(a, r)) { alive = 1; break; }
+                }
+                if (!alive)
+                    for (; w < ACTIVE_WORDS; w++)
+                        if (active[w] & col[w]) { alive = 1; break; }
+                if (alive)
+                    word |= UINT64_C(1) << b;
             }
-            new_active[w] = word;
+            next[dw] = word;
         }
 
-        for (int j = 0; j < ACTIVE_WORDS; j++)
-            active[j] = new_active[j];
+        if (!memcmp(active, next, sizeof active))
+            break;
+        memcpy(active, next, sizeof active);
     }
 
-    for (int j = 0; j < ACTIVE_WORDS; j++)
-        active_out[j] = active[j];
+    memcpy(active_out, active, sizeof active);
 }
 
-int main(void)
+/* ------------------------------------------------------------------ */
+/*  horizontal live-set (AVX-512, 8 destination columns per ZMM)       */
+/* ------------------------------------------------------------------ */
+__attribute__((target("avx512f"), noinline))
+static void compute_live_set_avx512(uint64_t *restrict active_out,
+                                    const Tile *restrict graph,
+                                    int passes)
 {
-    srand(time(NULL));
-    static RefVec refs[NUM_BITS];
+    uint64_t active[ACTIVE_WORDS];
+    for (int w = 0; w < ACTIVE_WORDS; w++)
+        active[w] = UINT64_MAX;
 
-    /* build column-major reference graph */
+    for (int p = 0; p < passes; p++) {
+        uint64_t next[ACTIVE_WORDS] = {0};
+        __m512i act[ACTIVE_WORDS];
+        for (int w = 0; w < ACTIVE_WORDS; w++)
+            act[w] = _mm512_set1_epi64((long long)active[w]);
+
+        for (int dw = 0; dw < ACTIVE_WORDS; dw++) {
+            if (!active[dw])
+                continue;
+            uint64_t bits = 0;
+            for (int b = 0; b < 8; b++) {
+                const uint64_t (*tile)[8] = graph[dw * 8 + b];
+                __m512i acc = _mm512_setzero_si512();
+                for (int w = 0; w < ACTIVE_WORDS; w++) {
+                    __m512i r = _mm512_loadu_si512((const void *)tile[w]);
+                    acc = _mm512_or_si512(acc, _mm512_and_si512(r, act[w]));
+                }
+                bits |= (uint64_t)_mm512_cmpneq_epi64_mask(
+                    acc, _mm512_setzero_si512()) << (b * 8);
+            }
+            next[dw] = bits;
+        }
+
+        if (!memcmp(active, next, sizeof active))
+            break;
+        memcpy(active, next, sizeof active);
+    }
+
+    memcpy(active_out, active, sizeof active);
+}
+
+static void scalar_live_set(uint64_t *out, int passes)
+{
+    uint64_t active[ACTIVE_WORDS];
+    for (int w = 0; w < ACTIVE_WORDS; w++)
+        active[w] = UINT64_MAX;
+
+    for (int p = 0; p < passes; p++) {
+        uint64_t next[ACTIVE_WORDS] = {0};
+        for (int j = 0; j < NUM_BITS; j++)
+            for (int w = 0; w < ACTIVE_WORDS; w++)
+                if (refs[j][w] & active[w]) {
+                    next[j / 64] |= UINT64_C(1) << (j % 64);
+                    break;
+                }
+        memcpy(active, next, sizeof active);
+    }
+    memcpy(out, active, sizeof active);
+}
+
+static double elapsed(struct timespec a, struct timespec b)
+{
+    return (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) * 1e-9;
+}
+
+int main(int argc, char **argv)
+{
+    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
+    if (argc > 1 && !verify_only) {
+        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
+        return 2;
+    }
+
+    __builtin_cpu_init();
+    int have_avx2 = !!__builtin_cpu_supports("avx2");
+    int have_avx512 = !!__builtin_cpu_supports("avx512f");
+
+    srand(1);
+    memset(refs, 0, sizeof refs);
     for (int i = 0; i < NUM_BITS; i++) {
         int range = i + 1;
-        if (range > NUM_BITS)
-            range = NUM_BITS;
         int max = SET_BITS < range ? SET_BITS : range;
         int set = 0;
         while (set < max) {
-            int bit = rand() % range;   /* target object */
-            int w = i >> 6;             /* word for referrer i */
-            int b = i & 63;             /* bit for referrer i */
+            int target = rand() % range;
+            int w = i >> 6;
+            int b = i & 63;
             uint64_t mask = 1ULL << b;
-            if (!(refs[bit].word[w] & mask)) {
-                refs[bit].word[w] |= mask;
+            if (!(refs[target][w] & mask)) {
+                refs[target][w] |= mask;
                 set++;
             }
         }
     }
-
-    /* object N-1 is root — always alive */
     for (int w = 0; w < ACTIVE_WORDS; w++)
-        refs[NUM_BITS - 1].word[w] = ~0ULL;
+        refs[NUM_BITS - 1][w] = UINT64_MAX;
+    pack_columns();
 
-    uint64_t result[ACTIVE_WORDS];
+    uint64_t expected[ACTIVE_WORDS], result[ACTIVE_WORDS];
+    scalar_live_set(expected, PASSES);
+
+    int ok_avx2 = 1, ok_avx512 = 1;
+    if (have_avx2) {
+        compute_live_set(result, refs, PASSES);
+        ok_avx2 = !memcmp(result, expected, sizeof result);
+    }
+    if (have_avx512) {
+        compute_live_set_avx512(result, tiles, PASSES);
+        ok_avx512 = !memcmp(result, expected, sizeof result);
+    }
+
+    if (!ok_avx2 || !ok_avx512) {
+        fprintf(stderr, "verify FAIL (avx2=%d avx512=%d)\n", ok_avx2, ok_avx512);
+        return 1;
+    }
+    if (verify_only) {
+        printf("horizontal %dx%d verify PASS (avx2=%s avx512=%s)\n",
+               NUM_BITS, NUM_BITS,
+               have_avx2 ? "PASS" : "SKIP",
+               have_avx512 ? "PASS" : "SKIP");
+        return 0;
+    }
+
+    double graph_kb = (double)sizeof(refs) / 1024.0;
+    printf("horizontal %dx%d, %d runs x %d passes (%.1f KB graph)\n",
+           NUM_BITS, NUM_BITS, RUNS, PASSES, graph_kb);
+    printf("%-14s %10s %12s %12s %12s\n",
+           "impl", "time(s)", "runs/sec", "ns/run", "ns/pass");
 
     struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < RUNS; run++)
-        compute_live_set(result, refs, PASSES);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (have_avx2) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int run = 0; run < RUNS; run++) {
+            compute_live_set(result, refs, PASSES);
+            asm volatile("" : : "m"(result) : "memory");
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double sec = elapsed(t0, t1);
+        double ns = sec * 1e9 / RUNS;
+        printf("%-14s %10.3f %12.0f %12.1f %12.1f\n",
+               "AVX2 column", sec, RUNS / sec, ns, ns / PASSES);
+    }
+    if (have_avx512) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int run = 0; run < RUNS; run++) {
+            compute_live_set_avx512(result, tiles, PASSES);
+            asm volatile("" : : "m"(result) : "memory");
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double sec = elapsed(t0, t1);
+        double ns = sec * 1e9 / RUNS;
+        printf("%-14s %10.3f %12.0f %12.1f %12.1f\n",
+               "AVX-512 x8", sec, RUNS / sec, ns, ns / PASSES);
+    } else {
+        printf("%-14s SKIP (requires AVX512F)\n", "AVX-512 x8");
+    }
 
-    double sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double ns_run  = (sec / RUNS) * 1e9;
-    double ns_pass = ns_run / PASSES;
-    double graph_kb = (double)NUM_BITS * sizeof(RefVec) / 1024.0;
-    double peak_gb_s = (graph_kb * 1024.0 * PASSES * RUNS / sec) / 1e9;
-
-    printf("%d runs x %d passes in %.3f s\n", RUNS, PASSES, sec);
-    printf("throughput : %.0f runs/sec\n", RUNS / sec);
-    printf("time       : %.1f ns/run, %.1f ns/pass\n", ns_run, ns_pass);
-    printf("graph size : %.1f KB | peak bandwidth: %.1f GB/s\n", graph_kb, peak_gb_s);
-    print_bits(result, NUM_BITS);
-
+    printf("verify       : PASS\n");
+    print_bits(expected, NUM_BITS);
     return 0;
 }

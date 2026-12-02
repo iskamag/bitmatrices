@@ -1,46 +1,27 @@
 /* transpose.c
  *
- * Points-to -> pointed-by bit-matrix transpose, accelerated with BMI2 PEXT.
- *
- * Column kernels extract one pointed-by column at a time (sllv+movemask:
- * correct and fast for a single column).  Full kernels transpose the whole
- * matrix; the naive one revisits every source word once per column (N reads
- * per word), the blocked ones stream each source word once.
- *
- * The 8x8 step uses the PEXT idiom: pack the 8 source rows' bytes into a
- * uint64 A (byte k = byte b of source row R+k); then column m of the block is
- *   PEXT(A, 0x0101010101010101ULL << m)
- * which gathers the 8 strided bits into the low byte in one instruction.
- *
- * Measured on this machine (Zen 2, see c/pext_micro.c): PDEP/PEXT are
- * microcoded and their cost SCALES WITH MASK DENSITY -- ~43 cycles even for
- * an 8-bit mask, ~125 cycles at 32 set bits (popcnt: ~2).  One PEXT per 8x8
- * block therefore costs more than the entire SWAR transpose of that block,
- * so PEXT loses by ~19x on the full transpose and ~13x per column.
- *
- * The fastest full transpose here is full_stream_avx2: refs[t][w] is fed by
- * 64 contiguous source qwords (rows [64w, 64w+64)), so a per-word sllv +
- * movemaskpd stream reads every source word once, all in 1-uop AVX2 ops,
- * with the extracted bits already in output position.  ~1.9-2.1us, ~2.5x
- * faster than the SWAR transpose (which itself beats full movemask by
- * ~1.6x and PEXT by ~18x).
- *
- * All kernels (single-column and full) are benchmarked side by side and
- * verified against the points-to matrix.
- *
- * Build: make c   (auto-discovered; requires BMI2: -march=native on Zen2+)
+ * Points-to -> pointed-by bit-matrix transpose: compares single-column and
+ * full-matrix kernels (AVX2 movemask, BMI2 PEXT, blocked 8x8 SWAR, full
+ * AVX2 streaming, and AVX-512 GFNI + VBMI + scatter).
  */
-
 #include "config.h"
 #include "points_to.h"
-
-/* points-to stored SoA word-major: pt[w][i] = word w of object i's row */
+#include <string.h>
 
 #define N NUM_BITS
 #define W ACTIVE_WORDS
 
+static inline int gfni_available(void)
+{
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("gfni") &&
+           __builtin_cpu_supports("avx512f") &&
+           __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vbmi");
+}
+
 /* ------------------------------------------------------------------ */
-/*  Single column: movemask method (baseline)                        */
+/*  Single column kernels                                              */
 /* ------------------------------------------------------------------ */
 __attribute__((noinline))
 static void column_movemask(RefSet *restrict refs, int target)
@@ -54,22 +35,19 @@ static void column_movemask(RefSet *restrict refs, int target)
         uint64_t word = 0;
         const uint64_t *src = &col[w * 64];
         for (int k = 0; k < 8; k++) {
-            __m256i a = _mm256_loadu_si256((__m256i *)(src + k * 8 + 0));
-            __m256i b = _mm256_loadu_si256((__m256i *)(src + k * 8 + 4));
+            __m256i a = _mm256_loadu_si256((const __m256i *)(src + k * 8 + 0));
+            __m256i b = _mm256_loadu_si256((const __m256i *)(src + k * 8 + 4));
             a = _mm256_sllv_epi64(a, vshift);
             b = _mm256_sllv_epi64(b, vshift);
             int ma = _mm256_movemask_pd((__m256d)a);
             int mb = _mm256_movemask_pd((__m256d)b);
-            word |= (uint64_t)ma << (k * 8 + 0);
-            word |= (uint64_t)mb << (k * 8 + 4);
+            word |= (uint64_t)(unsigned)ma << (k * 8 + 0);
+            word |= (uint64_t)(unsigned)mb << (k * 8 + 4);
         }
         refs[target][w] = word;
     }
 }
 
-/* ------------------------------------------------------------------ */
-/*  Single column: PEXT method                                         */
-/* ------------------------------------------------------------------ */
 __attribute__((noinline))
 static void column_pext(RefSet *restrict refs, int target)
 {
@@ -82,7 +60,7 @@ static void column_pext(RefSet *restrict refs, int target)
     uint64_t mask = 0x0101010101010101ULL << jm;
 
     for (int R = 0; R < N; R += 8) {
-        const uint64_t *plane = pt[jw] + R;   /* 8 contiguous words */
+        const uint64_t *plane = pt[jw] + R;
         uint64_t A = 0;
         for (int k = 0; k < 8; k++)
             A |= (uint64_t)((const uint8_t *)&plane[k])[jb] << (k * 8);
@@ -91,20 +69,6 @@ static void column_pext(RefSet *restrict refs, int target)
     }
 }
 
-/* ------------------------------------------------------------------ */
-/*  Full transpose: movemask method (baseline)                         */
-/* ------------------------------------------------------------------ */
-__attribute__((noinline))
-static void full_movemask(RefSet *restrict refs)
-{
-    for (int target = 0; target < N; target++)
-        column_movemask(refs, target);
-}
-
-/* ------------------------------------------------------------------ */
-/*  8x8 bit-matrix transpose on a uint64 (byte r = row r -> byte c).   */
-/*  Hacker's Delight / Bit Twiddling Hacks, three shift/mask steps.    */
-/* ------------------------------------------------------------------ */
 static inline uint64_t transpose8x8(uint64_t x)
 {
     uint64_t t;
@@ -117,69 +81,6 @@ static inline uint64_t transpose8x8(uint64_t x)
     return x;
 }
 
-/* ------------------------------------------------------------------ */
-/*  Full transpose: blocked 8x8 SWAR (reads each source word once).    */
-/*  PEXT is microcoded/slow on Zen2 (~43 cycles even for an 8-bit      */
-/*  mask, scaling with density); the SWAR transpose wins by ~19x.      */
-/* ------------------------------------------------------------------ */
-__attribute__((noinline))
-static void full_swar(RefSet *restrict refs)
-{
-    for (int j = 0; j < N; j++)
-        for (int w = 0; w < W; w++)
-            refs[j][w] = 0;
-
-    for (int R = 0; R < N; R += 8) {
-        int rw = R >> 6;
-        int rb = (R & 63) >> 3;
-        for (int cw = 0; cw < VEC_WORDS; cw++) {
-            const uint64_t *plane = pt[cw] + R;   /* rows R..R+7 of plane cw */
-            for (int cb = 0; cb < 8; cb++) {
-                int C = cw * 64 + cb * 8;
-                if (C >= N) break;
-                uint64_t A = 0;
-                for (int k = 0; k < 8; k++)
-                    A |= (uint64_t)((const uint8_t *)&plane[k])[cb] << (k * 8);
-                uint64_t At = transpose8x8(A);
-                for (int m = 0; m < 8; m++)
-                    ((uint8_t *)&refs[C + m][rw])[rb] =
-                        (uint8_t)((At >> (m * 8)) & 0xFF);
-            }
-        }
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/*  Full transpose: per-word sllv/movemaskpd streaming.                */
-/*  refs[t][w] owns rows [64w, 64w+64) of column t, and those 64      */
-/*  source qwords are contiguous; every source word is read once       */
-/*  (L1-resident streams), and movemask bits land directly at their   */
-/*  output positions -- no byte gather, no scatter.                   */
-/* ------------------------------------------------------------------ */
-__attribute__((noinline))
-static void full_stream_avx2(RefSet *restrict refs)
-{
-    for (int w = 0; w < W; w++) {
-        const uint64_t *src = &pt[w][64 * w];
-        for (int c = 0; c < 64; c++) {
-            __m256i vs = _mm256_set1_epi64x(63 - c);
-            const uint64_t *p = src;
-            uint64_t q = 0;
-            for (int j = 0; j < 16; j++) {
-                __m256i a = _mm256_loadu_si256((const __m256i *)p);
-                a = _mm256_sllv_epi64(a, vs);
-                q |= (uint64_t)(unsigned)_mm256_movemask_pd((__m256d)a)
-                     << (4 * j);
-                p += 4;
-            }
-            refs[64 * w + c][w] = q;
-        }
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/*  Single column: SWAR                                                */
-/* ------------------------------------------------------------------ */
 __attribute__((noinline))
 static void column_swar(RefSet *restrict refs, int target)
 {
@@ -201,31 +102,53 @@ static void column_swar(RefSet *restrict refs, int target)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Full transpose: blocked 8x8 PEXT (reads each source word once)     */
+/*  Full transpose kernels                                             */
 /* ------------------------------------------------------------------ */
+__attribute__((noinline))
+static void full_movemask(RefSet *restrict refs)
+{
+    for (int target = 0; target < N; target++)
+        column_movemask(refs, target);
+}
+
+__attribute__((noinline))
+static void full_swar(RefSet *restrict refs)
+{
+    for (int R = 0; R < N; R += 8) {
+        int rw = R >> 6;
+        int rb = (R & 63) >> 3;
+        for (int cw = 0; cw < W; cw++) {
+            const uint64_t *plane = pt[cw] + R;
+            for (int cb = 0; cb < 8; cb++) {
+                int C = cw * 64 + cb * 8;
+                uint64_t A = 0;
+                for (int k = 0; k < 8; k++)
+                    A |= (uint64_t)((const uint8_t *)&plane[k])[cb] << (k * 8);
+                uint64_t At = transpose8x8(A);
+                for (int m = 0; m < 8; m++)
+                    ((uint8_t *)&refs[C + m][rw])[rb] =
+                        (uint8_t)((At >> (m * 8)) & 0xFF);
+            }
+        }
+    }
+}
+
 __attribute__((noinline))
 static void full_pext(RefSet *restrict refs)
 {
-    for (int j = 0; j < N; j++)
-        for (int w = 0; w < W; w++)
-            refs[j][w] = 0;
-
     for (int R = 0; R < N; R += 8) {
-        for (int cw = 0; cw < VEC_WORDS; cw++) {
-            const uint64_t *plane = pt[cw] + R;   /* rows R..R+7 of plane cw */
+        int rw = R >> 6;
+        int rb = (R & 63) >> 3;
+        for (int cw = 0; cw < W; cw++) {
+            const uint64_t *plane = pt[cw] + R;
             uint64_t wrd[8];
             for (int k = 0; k < 8; k++)
                 wrd[k] = plane[k];
-
-            for (int cb = 0; cb < 8; cb++) {       /* byte = column group */
+            for (int cb = 0; cb < 8; cb++) {
                 int C = cw * 64 + cb * 8;
-                if (C >= N) break;
                 uint64_t A = 0;
                 for (int k = 0; k < 8; k++)
                     A |= (uint64_t)((const uint8_t *)&wrd[k])[cb] << (k * 8);
-
-                int rw = R >> 6;
-                int rb = (R & 63) >> 3;
                 for (int m = 0; m < 8; m++) {
                     uint64_t d = _pext_u64(A, 0x0101010101010101ULL << m);
                     ((uint8_t *)&refs[C + m][rw])[rb] = (uint8_t)d;
@@ -235,13 +158,81 @@ static void full_pext(RefSet *restrict refs)
     }
 }
 
+/* Full streaming AVX2 transpose visiting every (cw, rw) 64x64 tile pair. */
+__attribute__((target("avx2"), noinline))
+static void full_stream_avx2(RefSet *restrict refs)
+{
+    for (int cw = 0; cw < W; cw++) {
+        for (int rw = 0; rw < W; rw++) {
+            const uint64_t *src = &pt[cw][64 * rw];
+            for (int c = 0; c < 64; c++) {
+                __m256i vs = _mm256_set1_epi64x(63 - c);
+                uint64_t q = 0;
+                for (int k = 0; k < 64; k += 4) {
+                    __m256i a = _mm256_loadu_si256((const __m256i *)(src + k));
+                    a = _mm256_sllv_epi64(a, vs);
+                    q |= (uint64_t)(unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(a)) << k;
+                }
+                refs[64 * cw + c][rw] = q;
+            }
+        }
+    }
+}
+
+/* Full 64x64 tile transpose via GFNI affine + AVX-512 VBMI + qword scatter. */
+__attribute__((target("gfni,avx512f,avx512bw,avx512vbmi"), noinline))
+static void full_gfni(RefSet *restrict refs)
+{
+    static const unsigned char packing[64] = {
+        56,48,40,32,24,16,8,0, 57,49,41,33,25,17,9,1,
+        58,50,42,34,26,18,10,2, 59,51,43,35,27,19,11,3,
+        60,52,44,36,28,20,12,4, 61,53,45,37,29,21,13,5,
+        62,54,46,38,30,22,14,6, 63,55,47,39,31,23,15,7
+    };
+    const __m512i index = _mm512_loadu_si512(packing);
+    const __m512i basis = _mm512_set1_epi64(0x8040201008040201ULL);
+    const __m512i offsets = _mm512_setr_epi64(0, W, 16 * W, 17 * W, 32 * W, 33 * W, 48 * W, 49 * W);
+
+    for (int cw = 0; cw < W; ++cw) {
+        for (int rw = 0; rw < W; ++rw) {
+            __m512i a0 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 0])), 0);
+            __m512i a1 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 8])), 0);
+            __m512i a2 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 16])), 0);
+            __m512i a3 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 24])), 0);
+            __m512i a4 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 32])), 0);
+            __m512i a5 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 40])), 0);
+            __m512i a6 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 48])), 0);
+            __m512i a7 = _mm512_gf2p8affine_epi64_epi8(basis, _mm512_permutexvar_epi8(index, _mm512_loadu_si512(&pt[cw][rw * 64 + 56])), 0);
+
+            __m512i t0 = _mm512_unpacklo_epi8(a0, a1), t1 = _mm512_unpackhi_epi8(a0, a1);
+            __m512i t2 = _mm512_unpacklo_epi8(a2, a3), t3 = _mm512_unpackhi_epi8(a2, a3);
+            __m512i t4 = _mm512_unpacklo_epi8(a4, a5), t5 = _mm512_unpackhi_epi8(a4, a5);
+            __m512i t6 = _mm512_unpacklo_epi8(a6, a7), t7 = _mm512_unpackhi_epi8(a6, a7);
+
+            __m512i u0 = _mm512_unpacklo_epi16(t0, t2), u1 = _mm512_unpackhi_epi16(t0, t2);
+            __m512i u2 = _mm512_unpacklo_epi16(t1, t3), u3 = _mm512_unpackhi_epi16(t1, t3);
+            __m512i u4 = _mm512_unpacklo_epi16(t4, t6), u5 = _mm512_unpackhi_epi16(t4, t6);
+            __m512i u6 = _mm512_unpacklo_epi16(t5, t7), u7 = _mm512_unpackhi_epi16(t5, t7);
+
+            _mm512_i64scatter_epi64(&refs[cw * 64 +  0][rw], offsets, _mm512_unpacklo_epi32(u0, u4), 8);
+            _mm512_i64scatter_epi64(&refs[cw * 64 +  2][rw], offsets, _mm512_unpackhi_epi32(u0, u4), 8);
+            _mm512_i64scatter_epi64(&refs[cw * 64 +  4][rw], offsets, _mm512_unpacklo_epi32(u1, u5), 8);
+            _mm512_i64scatter_epi64(&refs[cw * 64 +  6][rw], offsets, _mm512_unpackhi_epi32(u1, u5), 8);
+            _mm512_i64scatter_epi64(&refs[cw * 64 +  8][rw], offsets, _mm512_unpacklo_epi32(u2, u6), 8);
+            _mm512_i64scatter_epi64(&refs[cw * 64 + 10][rw], offsets, _mm512_unpackhi_epi32(u2, u6), 8);
+            _mm512_i64scatter_epi64(&refs[cw * 64 + 12][rw], offsets, _mm512_unpacklo_epi32(u3, u7), 8);
+            _mm512_i64scatter_epi64(&refs[cw * 64 + 14][rw], offsets, _mm512_unpackhi_epi32(u3, u7), 8);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
-/*  Verify pointed-by against the points-to matrix                     */
+/*  Verification                                                       */
 /* ------------------------------------------------------------------ */
 static int verify_pointed_by(const RefSet *refs)
 {
-    for (int i = 0; i < N; i++)              /* referrer i */
-        for (int j = 0; j < N; j++) {        /* target j */
+    for (int i = 0; i < N; i++)
+        for (int j = 0; j < N; j++) {
             int has_pt = (pt[j >> 6][i] >> (j & 63)) & 1;
             int has_pb = (refs[j][i >> 6] >> (i & 63)) & 1;
             if (has_pt != has_pb)
@@ -250,118 +241,116 @@ static int verify_pointed_by(const RefSet *refs)
     return 1;
 }
 
-#define BENCH(label, CALLS_PER_RUN, body)                              \
+typedef void (*full_fn)(RefSet *);
+
+static double bench_full(const char *label, full_fn fn, RefSet *refs, int runs, int *ok_out)
+{
+    /* Poison output first so incomplete tile coverage cannot false-PASS. */
+    memset(refs, 0xa5, sizeof(RefSet) * N);
+    fn(refs);
+    int ok = verify_pointed_by(refs);
+    *ok_out = ok;
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int run = 0; run < runs; run++) {
+        fn(refs);
+        asm volatile("" : : "m"(refs) : "memory");
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double ns = (sec / runs) * 1e9;
+    printf("%-16s %10.3f %12.1f %12.1f %8s\n",
+           label, sec, runs / sec, ns, ok ? "PASS" : "FAIL");
+    return ns;
+}
+
+#define BENCH_COL(label, body)                                          \
     do {                                                                \
-        clock_gettime(CLOCK_MONOTONIC, &t0);                           \
-        for (int run = 0; run < (RUNS); run++) {                       \
+        clock_gettime(CLOCK_MONOTONIC, &t0);                            \
+        for (int run = 0; run < (RUNS); run++) {                        \
             body;                                                       \
-            asm volatile("" : : "m"(refs) : "memory");                 \
+            asm volatile("" : : "m"(refs) : "memory");                  \
         }                                                               \
-        clock_gettime(CLOCK_MONOTONIC, &t1);                           \
-        sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9; \
-        ns_run = (sec / RUNS) * 1e9 * (CALLS_PER_RUN == 0 ? 1 : 1);     \
-        printf("%-16s %10.3f %12.0f %12.1f\n",                         \
-               label, sec, RUNS / sec, (sec / RUNS) * 1e9);            \
+        clock_gettime(CLOCK_MONOTONIC, &t1);                            \
+        sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;\
+        printf("%-16s %10.3f %12.0f %12.1f\n",                          \
+               label, sec, RUNS / sec, (sec / RUNS) * 1e9);             \
     } while (0)
 
-int main(void)
+int main(int argc, char **argv)
 {
-    srand(time(NULL));
-    static RefSet refs[NUM_BITS];
+    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
+    if (argc > 1 && !verify_only) {
+        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
+        return 2;
+    }
 
+    srand(1);
+    static RefSet refs[NUM_BITS];
     build_points_to_matrix();
+
+    int have_gfni = gfni_available();
+    if (verify_only) {
+        full_fn fns[] = { full_movemask, full_pext, full_swar, full_stream_avx2 };
+        const char *names[] = { "movemask", "pext", "swar", "stream_avx2" };
+        for (size_t k = 0; k < sizeof fns / sizeof fns[0]; k++) {
+            memset(refs, 0xa5, sizeof refs);
+            fns[k](refs);
+            if (!verify_pointed_by(refs)) {
+                fprintf(stderr, "FAIL %s\n", names[k]);
+                return 1;
+            }
+        }
+        if (have_gfni) {
+            memset(refs, 0xa5, sizeof refs);
+            full_gfni(refs);
+            if (!verify_pointed_by(refs)) {
+                fprintf(stderr, "FAIL gfni\n");
+                return 1;
+            }
+        }
+        printf("transpose %dx%d verify PASS (avx2/swar/pext=PASS gfni=%s)\n",
+               N, N, have_gfni ? "PASS" : "SKIP");
+        return 0;
+    }
 
     int target = N / 2;
     struct timespec t0, t1;
-    double sec, ns_run;
+    double sec;
 
-    printf("transpose : points-to -> pointed-by (%dx%d)\n", N, NUM_BITS);
-    printf("\n");
+    printf("transpose : points-to -> pointed-by (%dx%d)\n\n", N, N);
     printf("%-16s %10s %12s %12s\n", "phase", "time(s)", "runs/sec", "ns/run");
     printf("------------   ----------   -----------   ----------\n");
 
-    /* warm up */
     for (int run = 0; run < 1000; run++)
         column_movemask(refs, target);
 
-    /* single column: movemask vs pext vs swar */
-    BENCH("column movemask", 1, column_movemask(refs, target));
-    BENCH("column pext",     1, column_pext(refs, target));
-    BENCH("column swar",     1, column_swar(refs, target));
-
-    int col_ok_mm = verify_pointed_by(refs);
-    column_pext(refs, target);
-    /* only the target row is filled by single-column, so verify the whole
-       matrix instead via full transpose below */
-
+    BENCH_COL("column movemask", column_movemask(refs, target));
+    BENCH_COL("column pext",     column_pext(refs, target));
+    BENCH_COL("column swar",     column_swar(refs, target));
     printf("\n");
 
     int full_runs = RUNS / N + 1;
+    int ok_mm, ok_px, ok_sw, ok_st, ok_gf = 1;
+    double mm_full = bench_full("full movemask", full_movemask,    refs, full_runs, &ok_mm);
+    double px_full = bench_full("full pext",     full_pext,        refs, full_runs, &ok_px);
+    double sw_full = bench_full("full swar",     full_swar,        refs, full_runs, &ok_sw);
+    double st_full = bench_full("full stream",   full_stream_avx2, refs, full_runs, &ok_st);
+    double gf_full = 0.0;
+    if (have_gfni)
+        gf_full = bench_full("full gfni", full_gfni, refs, full_runs, &ok_gf);
+    else
+        printf("%-16s SKIP (requires GFNI+AVX512F/BW/VBMI)\n", "full gfni");
 
-    /* full transpose: movemask vs pext */
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < full_runs; run++) {
-        full_movemask(refs);
-        asm volatile("" : : "m"(refs) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double mm_full = (sec / full_runs) * 1e9;
-    int mm_ok = verify_pointed_by(refs);
-    printf("%-16s %10.3f %12.1f %12.1f %12s\n",
-           "full movemask", sec, full_runs / sec, mm_full,
-           mm_ok ? "PASS" : "FAIL");
-
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < full_runs; run++) {
-        full_pext(refs);
-        asm volatile("" : : "m"(refs) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double px_full = (sec / full_runs) * 1e9;
-    int px_ok = verify_pointed_by(refs);
     double matrix_kb = (double)(N * W * sizeof(uint64_t)) / 1024.0;
-    printf("%-16s %10.3f %12.1f %12.1f %12s\n",
-           "full pext", sec, full_runs / sec, px_full,
-           px_ok ? "PASS" : "FAIL");
-
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < full_runs; run++) {
-        full_swar(refs);
-        asm volatile("" : : "m"(refs) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double sw_full = (sec / full_runs) * 1e9;
-    int sw_ok = verify_pointed_by(refs);
-    printf("%-16s %10.3f %12.1f %12.1f %12s\n",
-           "full swar", sec, full_runs / sec, sw_full,
-           sw_ok ? "PASS" : "FAIL");
-
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < full_runs; run++) {
-        full_stream_avx2(refs);
-        asm volatile("" : : "m"(refs) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double st_full = (sec / full_runs) * 1e9;
-    int st_ok = verify_pointed_by(refs);
-    printf("%-16s %10.3f %12.1f %12.1f %12s\n",
-           "full stream", sec, full_runs / sec, st_full,
-           st_ok ? "PASS" : "FAIL");
-
-    printf("\n");
-    printf("full transpose : movemask %.1f ns | pext %.1f ns | swar %.1f ns | stream %.1f ns\n",
+    printf("\nmatrix size    : %.1f KB\n", matrix_kb);
+    printf("full transpose : movemask %.1f ns | pext %.1f ns | swar %.1f ns | stream %.1f ns",
            mm_full, px_full, sw_full, st_full);
-    printf("matrix size    : %.1f KB\n", matrix_kb);
-    printf("swar vs movemask: %.2fx %s\n",
-           mm_full / sw_full, sw_full < mm_full ? "faster" : "slower");
-    printf("stream vs swar : %.2fx %s\n",
-           sw_full / st_full, st_full < sw_full ? "faster" : "slower");
+    if (have_gfni)
+        printf(" | gfni %.1f ns", gf_full);
+    printf("\n");
     print_bits(refs[target], N);
 
-    (void)ns_run; (void)col_ok_mm;
-    return 0;
+    return (ok_mm && ok_px && ok_sw && ok_st && ok_gf) ? 0 : 1;
 }

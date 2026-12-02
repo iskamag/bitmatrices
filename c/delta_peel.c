@@ -1,38 +1,25 @@
 /* delta_peel.c
  *
- * Incremental live-set update from a write-barrier delta.
- *
- * A remembered set is maintained incrementally: between GC cycles the write
- * barrier records newly created references as a sparse "delta" bitmatrix.
- * Re-peeling the whole graph from scratch every cycle is the expensive case
- * (PASSES full sweeps).  Instead, keep the previous live set and do FORWARD
- * marking seeded only by the delta:
- *
- *   seed       = OR_{i in old_live} delta[i]          (new targets from live sources)
+ * Incremental live-set update from a write-barrier delta:
+ *   seed       = OR_{i in old_live} delta[i]
  *   frontier_0 = seed & ~old_live
  *   frontier_{p+1} = (OR_{i in frontier_p} matrix[i]) & ~(old_live | seen)
- *   new_live  = old_live | all frontiers
+ *   new_live   = old_live | all frontiers
  *
- * This is the dual of convergence-early-stop and is robust to long chains:
- * inserting one edge into a linked list yields a one-object frontier and one
- * propagation pass, versus N passes for a full re-peel.  Result is verified
- * bit-identical to a full re-peel on the updated matrix.
- *
- * Build: make c   (auto-discovered)
+ * Compares full re-peel, AVX2 delta-peel, and register-resident AVX-512
+ * delta-peel (reusing peel.h's shared SIMD backend).
  */
-
 #include "config.h"
 #include "peel.h"
+#include <string.h>
 
 #ifndef DELTA_EDGES
 #define DELTA_EDGES  8
 #endif
 
 /* ------------------------------------------------------------------ */
-/*  full re-peel baseline (DENSE_PASS, from bitvectors.c)              */
+/*  AVX2 row union (unmasked: forward marking intersects with ~seen)   */
 /* ------------------------------------------------------------------ */
-
-/* OR the rows selected by `sel` into acc (vectorized dense fast path) */
 static inline void or_rows(uint64_t *restrict acc,
                            const Vector *restrict vecs,
                            const uint64_t *restrict sel)
@@ -69,27 +56,27 @@ static inline int any_nonzero(const uint64_t *w)
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/*  delta-peel: forward marking seeded by the delta                    */
-/* ------------------------------------------------------------------ */
 __attribute__((noinline))
 static int delta_peel(uint64_t *restrict new_active,
                       const Vector *restrict mat,
                       const uint64_t *restrict old_active,
                       const Vector *restrict delta)
 {
-    uint64_t frontier[ACTIVE_WORDS];
-    uint64_t next[ACTIVE_WORDS];
-    uint64_t seen[ACTIVE_WORDS];
+    uint64_t frontier[ROW_WORDS];
+    uint64_t next[ROW_WORDS];
+    uint64_t seen[ROW_WORDS];
 
     for (int j = 0; j < ACTIVE_WORDS; j++) {
         new_active[j] = old_active[j];
         seen[j] = old_active[j];
     }
+    for (int j = ACTIVE_WORDS; j < ROW_WORDS; j++) {
+        new_active[j] = 0;
+        seen[j] = ~0ULL;
+    }
 
-    /* seed = new targets from already-live sources */
     or_rows(frontier, delta, old_active);
-    for (int j = 0; j < ACTIVE_WORDS; j++)
+    for (int j = 0; j < ROW_WORDS; j++)
         frontier[j] &= ~seen[j];
 
     int passes = 0;
@@ -99,7 +86,7 @@ static int delta_peel(uint64_t *restrict new_active,
             seen[j] |= frontier[j];
         }
         or_rows(next, mat, frontier);
-        for (int j = 0; j < ACTIVE_WORDS; j++)
+        for (int j = 0; j < ROW_WORDS; j++)
             frontier[j] = next[j] & ~seen[j];
         passes++;
     }
@@ -107,62 +94,118 @@ static int delta_peel(uint64_t *restrict new_active,
 }
 
 /* ------------------------------------------------------------------ */
-
-int main(void)
+/*  AVX-512 delta-peel (uses shared ZMM/VL row union from peel.h)      */
+/* ------------------------------------------------------------------ */
+PEEL512_TARGET __attribute__((noinline))
+static int delta_peel_avx512(uint64_t *restrict out,
+                             const Vector *restrict mat,
+                             const uint64_t *restrict old_active,
+                             const Vector *restrict delta)
 {
-    srand(time(NULL));
+    uint64_t frontier[ACTIVE_WORDS], next[ACTIVE_WORDS], seen[ACTIVE_WORDS];
+    uint64_t all = UINT64_MAX;
+    for (int w = 0; w < ACTIVE_WORDS; w++) {
+        seen[w] = old_active[w];
+        all &= seen[w];
+    }
+    if (all == UINT64_MAX) {
+        memcpy(out, seen, sizeof seen);
+        return 0;
+    }
+
+    peel_pass_avx512(next, delta, seen, 0);
+    uint64_t any = 0;
+    for (int w = 0; w < ACTIVE_WORDS; w++) {
+        frontier[w] = next[w] & ~seen[w];
+        any |= frontier[w];
+    }
+    int passes = 0;
+    while (any) {
+        uint64_t full = UINT64_MAX;
+        for (int w = 0; w < ACTIVE_WORDS; w++) {
+            seen[w] |= frontier[w];
+            full &= seen[w];
+        }
+        passes++;
+        if (full == UINT64_MAX)
+            break;
+        peel_pass_avx512(next, mat, frontier, 0);
+        any = 0;
+        for (int w = 0; w < ACTIVE_WORDS; w++) {
+            frontier[w] = next[w] & ~seen[w];
+            any |= frontier[w];
+        }
+    }
+    memcpy(out, seen, sizeof seen);
+    return passes;
+}
+
+int main(int argc, char **argv)
+{
+    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
+    if (argc > 1 && !verify_only) {
+        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
+        return 2;
+    }
+
+    srand(1);
     static Vector matrix[NUM_BITS];
     static Vector delta[NUM_BITS];
     static Vector full_result;
     uint64_t old_active[ACTIVE_WORDS];
-    uint64_t delta_active[ACTIVE_WORDS];
+    uint64_t delta_active[ROW_WORDS];
+    uint64_t delta512_active[ROW_WORDS];
     uint64_t full_words[ROW_WORDS];
 
     build_graph(matrix);
     mark_root_rows(matrix);
 
-    /* previous cycle's live set (on the old matrix) */
     compute_live_set(&full_result, matrix, PASSES);
     for (int j = 0; j < ACTIVE_WORDS; j++)
         old_active[j] = full_result.word[j];
     int old_live = popcount_words(old_active, ACTIVE_WORDS);
 
-    /* write-barrier delta: DELTA_EDGES new edges from LIVE sources to
-       (mostly) previously-unreachable targets, so they create real new
-       liveness.  delta[] is the sparse new-edge bitmatrix. */
     int added = 0, attempts = 0;
     while (added < DELTA_EDGES && attempts < DELTA_EDGES * 64) {
         attempts++;
         int src = rand() % NUM_BITS;
-        int sw = src >> 6, sb = src & 63;
-        if (!((old_active[sw] >> sb) & 1))
-            continue;                       /* source must be live */
+        if (!((old_active[src >> 6] >> (src & 63)) & 1))
+            continue;
         int dst = rand() % NUM_BITS;
-        int dw = dst >> 6, db = dst & 63;
-        uint64_t mask = 1ULL << db;
-        if (matrix[src].word[dw] & mask)
-            continue;                       /* edge already exists */
-        delta[src].word[dw] |= mask;        /* record in delta */
-        matrix[src].word[dw] |= mask;       /* apply to matrix */
+        uint64_t mask = 1ULL << (dst & 63);
+        if (matrix[src].word[dst >> 6] & mask)
+            continue;
+        delta[src].word[dst >> 6] |= mask;
+        matrix[src].word[dst >> 6] |= mask;
         added++;
     }
 
-    /* full re-peel on updated matrix */
     compute_live_set(&full_result, matrix, PASSES);
     for (int k = 0; k < ROW_WORDS; k++)
         full_words[k] = full_result.word[k];
     int full_live = popcount_words(full_words, ACTIVE_WORDS);
 
-    /* delta-peel */
     int dp_passes = delta_peel(delta_active, matrix, old_active, delta);
-    int dp_live = popcount_words(delta_active, ACTIVE_WORDS);
+    int ok = words_equal(delta_active, full_words, ACTIVE_WORDS);
 
-    /* verify: delta-peel == full re-peel */
-    int ok = 1;
-    for (int j = 0; j < ACTIVE_WORDS; j++)
-        if (delta_active[j] != full_words[j]) { ok = 0; break; }
+    int have_avx512 = peel512_available();
+    int dp512_passes = 0, ok512 = 1;
+    if (have_avx512) {
+        dp512_passes = delta_peel_avx512(delta512_active, matrix, old_active, delta);
+        ok512 = words_equal(delta512_active, delta_active, ACTIVE_WORDS) &&
+                dp512_passes == dp_passes;
+    }
 
-    /* benchmark full re-peel */
+    if (!ok || !ok512) {
+        fprintf(stderr, "verify FAIL (avx2=%d avx512=%d)\n", ok, ok512);
+        return 1;
+    }
+    if (verify_only) {
+        printf("delta_peel %dx%d verify PASS (avx2=PASS avx512=%s)\n",
+               NUM_BITS, NUM_BITS, have_avx512 ? "PASS" : "SKIP");
+        return 0;
+    }
+
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int run = 0; run < RUNS; run++) {
@@ -173,7 +216,6 @@ int main(void)
     double full_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     double full_ns = (full_sec / RUNS) * 1e9;
 
-    /* benchmark delta-peel */
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int run = 0; run < RUNS; run++) {
         delta_peel(delta_active, matrix, old_active, delta);
@@ -184,21 +226,32 @@ int main(void)
     double dp_ns = (dp_sec / RUNS) * 1e9;
 
     printf("delta_peel : incremental live-set from write-barrier delta\n");
-    printf("%dx%d, %d delta edges (%d applied from live sources)\n",
+    printf("%dx%d, %d delta edges (%d applied from live sources)\n\n",
            NUM_BITS, NUM_BITS, DELTA_EDGES, added);
-    printf("\n");
-    printf("%-14s %10s %12s %10s %10s\n",
+    printf("%-16s %10s %12s %10s %10s\n",
            "phase", "time(s)", "runs/sec", "ns/run", "passes");
-    printf("%-14s %10.3f %12.0f %10.1f %10d\n",
+    printf("%-16s %10.3f %12.0f %10.1f %10d\n",
            "full re-peel", full_sec, RUNS / full_sec, full_ns, PASSES);
-    printf("%-14s %10.3f %12.0f %10.1f %10s\n",
-           "delta-peel", dp_sec, RUNS / dp_sec, dp_ns, "-");
-    printf("\n");
-    printf("live set   : %d (old) -> %d (new), +%d from delta (delta-peel used %d passes)\n",
-           old_live, full_live, full_live - old_live, dp_passes);
-    printf("speedup    : %.1fx (%.1f ns vs %.1f ns)\n",
-           full_ns / dp_ns, dp_ns, full_ns);
-    printf("verify     : %s\n", ok ? "PASS" : "FAIL");
+    printf("%-16s %10.3f %12.0f %10.1f %10d\n",
+           "delta AVX2", dp_sec, RUNS / dp_sec, dp_ns, dp_passes);
 
+    if (have_avx512) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int run = 0; run < RUNS; run++) {
+            delta_peel_avx512(delta512_active, matrix, old_active, delta);
+            asm volatile("" : : "m"(delta512_active) : "memory");
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double dp512_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+        double dp512_ns = (dp512_sec / RUNS) * 1e9;
+        printf("%-16s %10.3f %12.0f %10.1f %10d\n",
+               "delta AVX-512", dp512_sec, RUNS / dp512_sec, dp512_ns, dp512_passes);
+    } else {
+        printf("%-16s SKIP (requires AVX512F+VL)\n", "delta AVX-512");
+    }
+
+    printf("\nlive set   : %d (old) -> %d (new), +%d from delta\n",
+           old_live, full_live, full_live - old_live);
+    printf("verify     : PASS\n");
     return 0;
 }

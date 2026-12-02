@@ -1,200 +1,233 @@
 /* transpose_layout.c
  *
- * Layout transpose: word-major [w][i]  ->  row-contiguous (pure vertical) [i][w],
- * then run the fast vertical peel (DENSE_PASS) to obtain the live set.
- *
- * vertical(points-to) and horizontal(points-to) compute the SAME live set
- * (object j survives iff some live object points to j), so the row-contiguous
- * vertical peel IS the fast horizontal: it produces the horizontal result at
- * vertical speed.  The one-time layout transpose puts a word-major-stored
- * matrix into the row-contiguous form the fast interleaved-accumulator peel
- * needs; for a static graph it amortizes over many GC cycles.
- *
- * Stats are printed for BOTH the transpose and the peel.
- *
- * Build: make c   (auto-discovered)
+ * Word-layout transpose: word-major matrix[w][i] -> row-contiguous
+ * vectors[i].word[w], followed by the raw vertical peel from peel.h.
+ * Includes the AVX-512 layout transpose and fused convert+first-peel pass.
  */
-
 #include "config.h"
+#include "peel.h"
 #include "points_to.h"
+#include <string.h>
 
-
-#define VEC_REGS         (((NUM_BITS) + 255) / 256)
-#define VECTORS_PER_WORD 64
-
-#if (VEC_WORDS % 4) != 0
-#error "transpose_layout requires NUM_BITS to be a multiple of 256"
-#endif
-
-typedef union {
-    __m256i  reg[VEC_REGS];
-    uint64_t word[VEC_REGS * 4];
-} Vector;
-
-/* word-major source: matrix[w][i] = word w of object i's outgoing row */
-static uint64_t matrix[VEC_WORDS][NUM_BITS] __attribute__((aligned(32)));
+static uint64_t matrix[VEC_WORDS][NUM_BITS] __attribute__((aligned(64)));
 
 /* ------------------------------------------------------------------ */
-/*  dense fast-path: OR 64 vectors with 4 interleaved accumulators    */
-/*  to hide the 3-cycle vpor latency.                                 */
+/*  AVX2 4x4 word-layout transpose (with safe tail for any W)          */
 /* ------------------------------------------------------------------ */
-#define DENSE_PASS(acc, block)                                          \
-  do {                                                                  \
-    for (int _r = 0; _r < VEC_REGS; _r++) {                             \
-      __m256i t0 = _mm256_setzero_si256();                              \
-      __m256i t1 = _mm256_setzero_si256();                              \
-      __m256i t2 = _mm256_setzero_si256();                              \
-      __m256i t3 = _mm256_setzero_si256();                              \
-      for (int _i = 0; _i < VECTORS_PER_WORD; _i += 8) {                \
-        t0 = _mm256_or_si256(t0, (block)[_i+0].reg[_r]);                \
-        t1 = _mm256_or_si256(t1, (block)[_i+1].reg[_r]);                \
-        t2 = _mm256_or_si256(t2, (block)[_i+2].reg[_r]);                \
-        t3 = _mm256_or_si256(t3, (block)[_i+3].reg[_r]);                \
-        t0 = _mm256_or_si256(t0, (block)[_i+4].reg[_r]);                \
-        t1 = _mm256_or_si256(t1, (block)[_i+5].reg[_r]);                \
-        t2 = _mm256_or_si256(t2, (block)[_i+6].reg[_r]);                \
-        t3 = _mm256_or_si256(t3, (block)[_i+7].reg[_r]);                \
-      }                                                                 \
-      acc[_r] = _mm256_or_si256(acc[_r],                                \
-            _mm256_or_si256(                                            \
-                _mm256_or_si256(t0, t1),                                \
-                _mm256_or_si256(t2, t3)));                              \
-    }                                                                   \
-  } while (0)
-
-/* ------------------------------------------------------------------ */
-/*  Layout transpose: matrix[w][i] -> vectors[i].word[w]
- *  Blocked 4x4 transpose of uint64 lanes: process 4 objects at a time,
- *  loading each of the 4 word-planes for those objects (4 contiguous
- *  loads), then unpack/permute into row-contiguous form.  Fully
- *  streaming over the word-planes (cache friendly).
- * ------------------------------------------------------------------ */
-__attribute__((noinline))
+__attribute__((target("avx2"), noinline))
 static void transpose_layout(Vector *restrict vectors)
 {
     for (int i = 0; i < NUM_BITS; i += 4) {
-        for (int r = 0; r < VEC_REGS; r++) {
+        int r = 0;
+        for (; (r + 1) * 4 <= VEC_WORDS; r++) {
             int w0 = r * 4;
             __m256i a = _mm256_loadu_si256((const __m256i *)&matrix[w0 + 0][i]);
             __m256i b = _mm256_loadu_si256((const __m256i *)&matrix[w0 + 1][i]);
             __m256i c = _mm256_loadu_si256((const __m256i *)&matrix[w0 + 2][i]);
             __m256i d = _mm256_loadu_si256((const __m256i *)&matrix[w0 + 3][i]);
 
-            __m256i ab_lo = _mm256_unpacklo_epi64(a, b);  /* [a0,b0,a2,b2] */
-            __m256i ab_hi = _mm256_unpackhi_epi64(a, b);  /* [a1,b1,a3,b3] */
-            __m256i cd_lo = _mm256_unpacklo_epi64(c, d);  /* [c0,d0,c2,d2] */
-            __m256i cd_hi = _mm256_unpackhi_epi64(c, d);  /* [c1,d1,c3,d3] */
+            __m256i ab_lo = _mm256_unpacklo_epi64(a, b);
+            __m256i ab_hi = _mm256_unpackhi_epi64(a, b);
+            __m256i cd_lo = _mm256_unpacklo_epi64(c, d);
+            __m256i cd_hi = _mm256_unpackhi_epi64(c, d);
 
-            vectors[i + 0].reg[r] = _mm256_permute2x128_si256(ab_lo, cd_lo, 0x20); /* [a0,b0,c0,d0] */
-            vectors[i + 1].reg[r] = _mm256_permute2x128_si256(ab_hi, cd_hi, 0x20); /* [a1,b1,c1,d1] */
-            vectors[i + 2].reg[r] = _mm256_permute2x128_si256(ab_lo, cd_lo, 0x31); /* [a2,b2,c2,d2] */
-            vectors[i + 3].reg[r] = _mm256_permute2x128_si256(ab_hi, cd_hi, 0x31); /* [a3,b3,c3,d3] */
+            vectors[i + 0].reg[r] = _mm256_permute2x128_si256(ab_lo, cd_lo, 0x20);
+            vectors[i + 1].reg[r] = _mm256_permute2x128_si256(ab_hi, cd_hi, 0x20);
+            vectors[i + 2].reg[r] = _mm256_permute2x128_si256(ab_lo, cd_lo, 0x31);
+            vectors[i + 3].reg[r] = _mm256_permute2x128_si256(ab_hi, cd_hi, 0x31);
         }
+        for (int w = r * 4; w < VEC_WORDS; w++)
+            for (int j = 0; j < 4; j++)
+                vectors[i + j].word[w] = matrix[w][i + j];
+        for (int w = VEC_WORDS; w < ROW_WORDS; w++)
+            for (int j = 0; j < 4; j++)
+                vectors[i + j].word[w] = 0;
     }
 }
 
 /* ------------------------------------------------------------------ */
-/*  vertical live-set on the row-contiguous matrix (== fast horizontal) */
+/*  AVX-512 8x8 ZMM layout transpose + fused convert-and-first-peel    */
 /* ------------------------------------------------------------------ */
-__attribute__((noinline))
-static void compute_live_set(Vector *restrict out,
-                             const Vector *restrict vecs,
-                             int passes)
+PEEL512_TARGET __attribute__((always_inline))
+static inline void transpose_layout_avx512_core(Vector *restrict dst,
+                                                uint64_t *restrict seed,
+                                                int fuse_peel)
 {
-    uint64_t active[ACTIVE_WORDS];
-    for (int j = 0; j < ACTIVE_WORDS; j++)
-        active[j] = ~0ULL;
-
-    for (int p = 0; p < passes; p++) {
-        __m256i acc[VEC_REGS];
-        for (int r = 0; r < VEC_REGS; r++)
-            acc[r] = _mm256_setzero_si256();
-
-        for (int w = 0; w < ACTIVE_WORDS; w++) {
-            uint64_t a = active[w];
-            if (a == 0)
-                continue;
-
-            const Vector *block = vecs + w * VECTORS_PER_WORD;
-
-            if (a == ~0ULL) {
-                DENSE_PASS(acc, block);
-            } else {
-                while (a) {
-                    int b = __builtin_ctzll(a);
-                    a &= a - 1;
-                    for (int r = 0; r < VEC_REGS; r++)
-                        acc[r] = _mm256_or_si256(acc[r], block[b].reg[r]);
-                }
+#if VEC_WORDS == 4
+    __m256i s0 = _mm256_setzero_si256(), s1 = s0, s2 = s0, s3 = s0;
+    for (int i = 0; i < NUM_BITS; i += 4) {
+        __m256i a = _mm256_loadu_si256((const __m256i *)&matrix[0][i]);
+        __m256i b = _mm256_loadu_si256((const __m256i *)&matrix[1][i]);
+        __m256i c = _mm256_loadu_si256((const __m256i *)&matrix[2][i]);
+        __m256i d = _mm256_loadu_si256((const __m256i *)&matrix[3][i]);
+        __m256i l = _mm256_unpacklo_epi64(a, b), h = _mm256_unpackhi_epi64(a, b);
+        __m256i m = _mm256_unpacklo_epi64(c, d), n = _mm256_unpackhi_epi64(c, d);
+        __m256i r0 = _mm256_permute2x128_si256(l, m, 0x20);
+        __m256i r1 = _mm256_permute2x128_si256(h, n, 0x20);
+        __m256i r2 = _mm256_permute2x128_si256(l, m, 0x31);
+        __m256i r3 = _mm256_permute2x128_si256(h, n, 0x31);
+        dst[i + 0].reg[0] = r0;
+        dst[i + 1].reg[0] = r1;
+        dst[i + 2].reg[0] = r2;
+        dst[i + 3].reg[0] = r3;
+        if (fuse_peel) {
+            s0 = _mm256_or_si256(s0, r0);
+            s1 = _mm256_or_si256(s1, r1);
+            s2 = _mm256_or_si256(s2, r2);
+            s3 = _mm256_or_si256(s3, r3);
+        }
+    }
+    if (fuse_peel)
+        _mm256_storeu_si256((__m256i *)seed,
+            _mm256_or_si256(_mm256_or_si256(s0, s1), _mm256_or_si256(s2, s3)));
+#else
+    for (int w = 0; w < VEC_WORDS; w += 8) {
+        int n = VEC_WORDS - w < 8 ? VEC_WORDS - w : 8;
+        __mmask8 mask = (__mmask8)((1u << n) - 1);
+        __m512i s0 = _mm512_setzero_si512(), s1 = s0, s2 = s0, s3 = s0;
+        for (int i = 0; i < NUM_BITS; i += 8) {
+            __m512i a[8], b[8], c[8], r[8];
+            for (int k = 0; k < 8; k++)
+                a[k] = w + k < VEC_WORDS ? _mm512_loadu_si512(&matrix[w + k][i])
+                                         : _mm512_setzero_si512();
+            for (int k = 0; k < 4; k++) {
+                b[2 * k]     = _mm512_unpacklo_epi64(a[2 * k], a[2 * k + 1]);
+                b[2 * k + 1] = _mm512_unpackhi_epi64(a[2 * k], a[2 * k + 1]);
+            }
+            for (int k = 0; k < 2; k++) {
+                c[4 * k + 0] = _mm512_shuffle_i64x2(b[4 * k],     b[4 * k + 2], 0x88);
+                c[4 * k + 1] = _mm512_shuffle_i64x2(b[4 * k + 1], b[4 * k + 3], 0x88);
+                c[4 * k + 2] = _mm512_shuffle_i64x2(b[4 * k],     b[4 * k + 2], 0xdd);
+                c[4 * k + 3] = _mm512_shuffle_i64x2(b[4 * k + 1], b[4 * k + 3], 0xdd);
+            }
+            for (int k = 0; k < 4; k++) {
+                r[k]     = _mm512_shuffle_i64x2(c[k], c[k + 4], 0x88);
+                r[k + 4] = _mm512_shuffle_i64x2(c[k], c[k + 4], 0xdd);
+            }
+            for (int k = 0; k < 8; k++)
+                _mm512_mask_storeu_epi64(dst[i + k].word + w, mask, r[k]);
+            if (fuse_peel) {
+                s0 = _mm512_or_si512(s0, _mm512_or_si512(r[0], r[4]));
+                s1 = _mm512_or_si512(s1, _mm512_or_si512(r[1], r[5]));
+                s2 = _mm512_or_si512(s2, _mm512_or_si512(r[2], r[6]));
+                s3 = _mm512_or_si512(s3, _mm512_or_si512(r[3], r[7]));
             }
         }
-
-        for (int r = 0; r < VEC_REGS; r++)
-            out->reg[r] = acc[r];
-
-        for (int j = 0; j < ACTIVE_WORDS; j++)
-            active[j] &= out->word[j];
+        if (fuse_peel)
+            _mm512_mask_storeu_epi64(seed + w, mask,
+                _mm512_or_si512(_mm512_or_si512(s0, s1), _mm512_or_si512(s2, s3)));
     }
+    for (int i = 0; i < NUM_BITS; i++)
+        for (int w = VEC_WORDS; w < ROW_WORDS; w++)
+            dst[i].word[w] = 0;
+#endif
 }
 
-/* ------------------------------------------------------------------ */
-/*  scalar reference (shape-independent) for verification              */
-/* ------------------------------------------------------------------ */
-static void scalar_live_set(uint64_t *restrict out,
-                            const Vector *restrict vecs,
-                            int passes)
+PEEL512_TARGET __attribute__((noinline))
+static void transpose_layout_avx512(Vector *restrict dst)
 {
-    uint64_t active[ACTIVE_WORDS];
-    for (int j = 0; j < ACTIVE_WORDS; j++)
-        active[j] = ~0ULL;
+    transpose_layout_avx512_core(dst, NULL, 0);
+}
 
-    uint64_t acc[VEC_REGS * 4];
+/* Fused convert + first raw peel pass, then continue from seed via peel.h. */
+PEEL512_TARGET __attribute__((noinline))
+static void transpose_and_peel_avx512(uint64_t *restrict out,
+                                      Vector *restrict dst,
+                                      int passes)
+{
+    if (passes <= 0) {
+        transpose_layout_avx512(dst);
+        for (int w = 0; w < ACTIVE_WORDS; w++)
+            out[w] = UINT64_MAX;
+        return;
+    }
+    uint64_t seed[ACTIVE_WORDS];
+    transpose_layout_avx512_core(dst, seed, 1);
+    if (passes == 1) {
+        memcpy(out, seed, sizeof seed);
+        return;
+    }
+    uint64_t full = UINT64_MAX;
+    for (int w = 0; w < ACTIVE_WORDS; w++)
+        full &= seed[w];
+    if (full == UINT64_MAX) {
+        memcpy(out, seed, sizeof seed);
+        return;
+    }
+    compute_live_set_avx512_from(out, dst, seed, passes - 1, 0);
+}
 
+static void scalar_live_set(uint64_t *restrict out, int passes)
+{
+    for (int w = 0; w < ACTIVE_WORDS; w++)
+        out[w] = UINT64_MAX;
     for (int p = 0; p < passes; p++) {
-        for (int k = 0; k < VEC_REGS * 4; k++)
-            acc[k] = 0;
-
-        for (int w = 0; w < ACTIVE_WORDS; w++) {
-            uint64_t a = active[w];
-            while (a) {
-                int b = __builtin_ctzll(a);
-                a &= a - 1;
-                int src = w * VECTORS_PER_WORD + b;
-                for (int k = 0; k < VEC_REGS * 4; k++)
-                    acc[k] |= vecs[src].word[k];
-            }
-        }
-
-        for (int k = 0; k < VEC_REGS * 4; k++)
-            out[k] = acc[k];
-        for (int j = 0; j < ACTIVE_WORDS; j++)
-            active[j] &= out[j];
+        uint64_t next[ACTIVE_WORDS] = {0};
+        for (int i = 0; i < NUM_BITS; i++)
+            if ((out[i >> 6] >> (i & 63)) & 1)
+                for (int w = 0; w < VEC_WORDS; w++)
+                    next[w] |= matrix[w][i];
+        for (int w = 0; w < ACTIVE_WORDS; w++)
+            out[w] &= next[w];
     }
 }
 
-/* ------------------------------------------------------------------ */
-
-int main(void)
+static int verify_layout(const Vector *vectors)
 {
-    srand(time(NULL));
+    for (int i = 0; i < NUM_BITS; i++)
+        for (int w = 0; w < VEC_WORDS; w++)
+            if (vectors[i].word[w] != matrix[w][i])
+                return 0;
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
+    if (argc > 1 && !verify_only) {
+        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
+        return 2;
+    }
+
+    srand(1);
     static Vector vectors[NUM_BITS];
     static Vector result;
-    uint64_t ref[VEC_REGS * 4];
+    uint64_t ref[ACTIVE_WORDS];
+    uint64_t out512[ACTIVE_WORDS];
 
     build_graph_wm(matrix);
     mark_root_wm(matrix);
 
-    /* --- verify the layout transpose itself --- */
+    memset(vectors, 0xa5, sizeof vectors);
     transpose_layout(vectors);
-    int tr_ok = 1;
-    for (int i = 0; i < NUM_BITS && tr_ok; i++)
-        for (int w = 0; w < VEC_WORDS; w++)
-            if (vectors[i].word[w] != matrix[w][i]) {
-                tr_ok = 0;
-                break;
-            }
+    int tr_ok = verify_layout(vectors);
+    scalar_live_set(ref, PASSES);
+    compute_live_set_raw(&result, vectors, PASSES);
+    int live_ok = words_equal(result.word, ref, ACTIVE_WORDS);
 
-    /* --- benchmark the layout transpose --- */
+    int have_avx512 = peel512_available();
+    int tr512_ok = 1, fused_ok = 1;
+    if (have_avx512) {
+        memset(vectors, 0xa5, sizeof vectors);
+        transpose_layout_avx512(vectors);
+        tr512_ok = verify_layout(vectors);
+
+        memset(vectors, 0xa5, sizeof vectors);
+        transpose_and_peel_avx512(out512, vectors, PASSES);
+        fused_ok = verify_layout(vectors) && words_equal(out512, ref, ACTIVE_WORDS);
+    }
+
+    if (!tr_ok || !live_ok || !tr512_ok || !fused_ok) {
+        fprintf(stderr, "verify FAIL (tr=%d live=%d tr512=%d fused=%d)\n",
+                tr_ok, live_ok, tr512_ok, fused_ok);
+        return 1;
+    }
+    if (verify_only) {
+        printf("transpose_layout %dx%d verify PASS (avx2=PASS avx512=%s)\n",
+               NUM_BITS, NUM_BITS, have_avx512 ? "PASS" : "SKIP");
+        return 0;
+    }
+
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int run = 0; run < RUNS; run++) {
@@ -202,53 +235,51 @@ int main(void)
         asm volatile("" : : "m"(vectors) : "memory");
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
-
     double tr_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double tr_ns  = (tr_sec / RUNS) * 1e9;
-    double tr_kb  = (double)(NUM_BITS * VEC_WORDS * sizeof(uint64_t)) / 1024.0;
-    double tr_gbs = (tr_kb * 1024.0 * RUNS / tr_sec) / 1e9;
 
-    /* --- benchmark the vertical peel (= fast horizontal) --- */
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int run = 0; run < RUNS; run++) {
-        compute_live_set(&result, vectors, PASSES);
+        compute_live_set_raw(&result, vectors, PASSES);
         asm volatile("" : : "m"(result) : "memory");
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
-
     double live_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double live_ns  = (live_sec / RUNS) * 1e9;
-    double live_ns_pass = live_ns / PASSES;
+
     double graph_kb = (double)NUM_BITS * sizeof(Vector) / 1024.0;
-    double live_gbs = (graph_kb * 1024.0 * PASSES * RUNS / live_sec) / 1e9;
+    printf("transpose_layout : word-major -> row-contiguous + raw peel (%dx%d, %.1f KB)\n\n",
+           NUM_BITS, NUM_BITS, graph_kb);
+    printf("%-18s %10s %12s %12s\n", "phase", "time(s)", "runs/sec", "ns/run");
+    printf("%-18s %10.3f %12.0f %12.1f\n",
+           "transpose AVX2", tr_sec, RUNS / tr_sec, (tr_sec / RUNS) * 1e9);
+    printf("%-18s %10.3f %12.0f %12.1f\n",
+           "peel raw AVX2", live_sec, RUNS / live_sec, (live_sec / RUNS) * 1e9);
 
-    /* --- verify the live set vs scalar reference --- */
-    scalar_live_set(ref, vectors, PASSES);
-    int live_ok = 1;
-    for (int k = 0; k < VEC_REGS * 4; k++)
-        if (result.word[k] != ref[k]) {
-            live_ok = 0;
-            break;
+    if (have_avx512) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int run = 0; run < RUNS; run++) {
+            transpose_layout_avx512(vectors);
+            asm volatile("" : : "m"(vectors) : "memory");
         }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double tr512_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
 
-    printf("transpose_layout : word-major -> row-contiguous + vertical peel\n");
-    printf("graph size       : %.1f KB (%dx%d)\n", graph_kb, NUM_BITS, NUM_BITS);
-    printf("\n");
-    printf("%-12s %10s %12s %12s %12s\n",
-           "phase", "time(s)", "runs/sec", "ns/run", "ns/pass");
-    printf("%-12s %10.3f %12.0f %12.1f %12s\n",
-           "transpose", tr_sec, RUNS / tr_sec, tr_ns, "-");
-    printf("%-12s %10.3f %12.0f %12.1f %12.1f\n",
-           "peel", live_sec, RUNS / live_sec, live_ns, live_ns_pass);
-    printf("\n");
-    printf("transpose bw : %.1f GB/s | peel bw: %.1f GB/s\n", tr_gbs, live_gbs);
-    printf("amortized    : %.1f ns/run after 1 transpose (%.0f peels to amortize)\n",
-           tr_ns + live_ns,
-           tr_ns / live_ns + 1);
-    printf("verify       : transpose %s | live set %s\n",
-           tr_ok ? "PASS" : "FAIL",
-           live_ok ? "PASS" : "FAIL");
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int run = 0; run < RUNS; run++) {
+            transpose_and_peel_avx512(out512, vectors, PASSES);
+            asm volatile("" : : "m"(vectors), "m"(out512) : "memory");
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double fused_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+
+        printf("%-18s %10.3f %12.0f %12.1f\n",
+               "transpose AVX-512", tr512_sec, RUNS / tr512_sec, (tr512_sec / RUNS) * 1e9);
+        printf("%-18s %10.3f %12.0f %12.1f\n",
+               "fused AVX-512", fused_sec, RUNS / fused_sec, (fused_sec / RUNS) * 1e9);
+    } else {
+        printf("%-18s SKIP (requires AVX512F+VL)\n", "AVX-512");
+    }
+
+    printf("\nverify : PASS\n");
     print_bits(result.word, NUM_BITS);
-
     return 0;
 }
