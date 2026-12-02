@@ -1,28 +1,34 @@
-.PHONY: all c cl hip clean
+.PHONY: all c cl hip vk clean
 
 BUILD  := build
 CC     := gcc
+CXX    := g++
 HIPCC  := hipcc
 CFLAGS := -O3 -march=native
 HIPFLAGS := -O3 --offload-arch=gfx1030
+
+# Vulkan port links against a tart checkout; see vk/build_and_run.sh.
+TART_DIR   ?= tart
+TART_BUILD ?= tart-build
+VKFLAGS    := -std=c++17 -O2 -I$(TART_DIR)/include
+VKLDFLAGS  := -L$(TART_BUILD) -Wl,-rpath,$(TART_BUILD) -ltart
 
 ROCM_LLVM  := /opt/rocm/llvm/bin
 ASM_MC     := $(ROCM_LLVM)/llvm-mc
 ASM_LD     := $(ROCM_LLVM)/ld.lld
 ASM_OBJCPY := $(ROCM_LLVM)/llvm-objcopy
 
-all: c cl hip
+all: c cl vk
 
 # ---------------------------------------------------------------------------
 # CPU (C)
 # ---------------------------------------------------------------------------
-# c/*.c are built generically by the wildcard rule below; each binary's
-# matrix size (and, in offset_table, its segment-LUT width) follows the
-# NUM_BITS default in c/config.h unless overridden with -DNUM_BITS=...
+# c/*.c are built generically by the wildcard rule below; override matrix size
+# with -DNUM_BITS=512 (use `make -B` when changing CFLAGS).
 C_SRCS := $(wildcard c/*.c)
 C_BINS := $(patsubst c/%.c,$(BUILD)/c/%,$(C_SRCS))
 
-$(BUILD)/c/%: c/%.c | $(BUILD)/c
+$(BUILD)/c/%: c/%.c c/config.h c/peel.h c/points_to.h | $(BUILD)/c
 	$(CC) $(CFLAGS) -o $@ $<
 
 c: $(C_BINS)
@@ -36,7 +42,15 @@ $(BUILD)/cl/bitvectors_opencl: cl/bitvectors_opencl.c cl/kernel.cl | $(BUILD)/cl
 cl: $(BUILD)/cl/bitvectors_opencl
 
 # ---------------------------------------------------------------------------
-# HIP
+# Vulkan (single-wave subgroup ballot port in vk/peel_vulkan.cpp)
+# ---------------------------------------------------------------------------
+$(BUILD)/vk/peel_vulkan: vk/peel_vulkan.cpp | $(BUILD)/vk
+	$(CXX) $(VKFLAGS) -o $@ $< $(VKLDFLAGS)
+
+vk: $(BUILD)/vk/peel_vulkan
+
+# ---------------------------------------------------------------------------
+# HIP (legacy)
 # ---------------------------------------------------------------------------
 HIP_SRCS := $(filter-out hip/kernel_stub.cu hip/run_asm.cu,$(wildcard hip/*.cu))
 HIP_BINS := $(patsubst hip/%.cu,$(BUILD)/hip/%,$(HIP_SRCS))
@@ -44,19 +58,6 @@ HIP_BINS := $(patsubst hip/%.cu,$(BUILD)/hip/%,$(HIP_SRCS))
 $(BUILD)/hip/%: hip/%.cu | $(BUILD)/hip
 	$(HIPCC) $(HIPFLAGS) -o $@ $<
 
-# Single-wave scalar-mask kernel. Force matching code generation and ballot
-# width; a 64-thread launch alone does not select wave64 on RDNA.
-$(BUILD)/hip/live_set_scalar_hip: hip/live_set_scalar_hip.cu hip/live_set_scalar.h | $(BUILD)/hip
-	$(HIPCC) $(HIPFLAGS) -mno-wavefrontsize64 -o $@ $<
-
-$(BUILD)/hip/live_set_scalar_hip_wave64: hip/live_set_scalar_hip.cu hip/live_set_scalar.h | $(BUILD)/hip
-	$(HIPCC) $(HIPFLAGS) -mwavefrontsize64 -DPEEL_WAVE_SIZE=64 -o $@ $<
-
-.PHONY: hip-scalar hip-scalar-wave64
-hip-scalar: $(BUILD)/hip/live_set_scalar_hip
-hip-scalar-wave64: $(BUILD)/hip/live_set_scalar_hip_wave64
-
-# Assembly kernel
 ASM_CO := live_set_asm.co
 
 $(ASM_CO): hip/live_set_asm.s hip/live_set_dpp_reduce.inc hip/live_set_passes.inc | $(BUILD)/hip
@@ -76,7 +77,7 @@ hip: $(HIP_BINS) $(BUILD)/hip/run_asm
 # ---------------------------------------------------------------------------
 # Clean
 # ---------------------------------------------------------------------------
-$(BUILD)/c $(BUILD)/cl $(BUILD)/hip:
+$(BUILD)/c $(BUILD)/cl $(BUILD)/hip $(BUILD)/vk:
 	mkdir -p $@
 
 clean:

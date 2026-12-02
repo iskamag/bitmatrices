@@ -1,2 +1,6 @@
 build/
 *~
+
+# tart checkout/build for the Vulkan port, see README
+/tart/
+/tart-build/
