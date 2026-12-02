@@ -74,8 +74,14 @@ static void compute_live_set(uint64_t *restrict out, int passes)
             }
             out[w] = word_acc;
         }
-        for (int j = 0; j < ACTIVE_WORDS; j++)
-            active[j] &= out[j];
+        uint64_t changed = 0;
+        for (int j = 0; j < ACTIVE_WORDS; j++) {
+            uint64_t next_a = active[j] & out[j];
+            changed |= active[j] ^ next_a;
+            active[j] = next_a;
+        }
+        if (!changed)
+            break;
     }
 }
 
@@ -156,10 +162,16 @@ static inline void or512_partial(uint64_t *restrict out, const uint64_t *restric
                     if (!k)
                         continue;
                     int src = 64 * aw + b;
+                    if (k == 0xFF) {
 #pragma GCC unroll 8
-                    for (int w = 0; w < VEC_WORDS; w++)
-                        v[w] = _mm512_mask_or_epi64(
-                            v[w], k, v[w], _mm512_loadu_si512(matrix[w] + src));
+                        for (int w = 0; w < VEC_WORDS; w++)
+                            v[w] = _mm512_or_si512(v[w], _mm512_loadu_si512(matrix[w] + src));
+                    } else {
+#pragma GCC unroll 8
+                        for (int w = 0; w < VEC_WORDS; w++)
+                            v[w] = _mm512_mask_or_epi64(
+                                v[w], k, v[w], _mm512_loadu_si512(matrix[w] + src));
+                    }
                 }
             }
         }
@@ -226,20 +238,34 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    srand(1);
-    build_graph_wm(matrix);
-    mark_root_wm(matrix);
-
-    uint64_t expected[VEC_WORDS], result[VEC_WORDS], result512[VEC_WORDS];
-    scalar_live_set(expected, PASSES);
-    compute_live_set(result, PASSES);
-    int ok = !memcmp(result, expected, sizeof expected);
-
     int have_avx512 = avx512_wm_available();
-    int ok512 = 1;
-    if (have_avx512) {
-        compute_live_set_avx512(result512, PASSES);
-        ok512 = !memcmp(result512, expected, sizeof expected);
+    uint64_t expected[VEC_WORDS], result[VEC_WORDS], result512[VEC_WORDS];
+    int ok = 1, ok512 = 1;
+
+    /* Verify across sparse, dense, and canonical graphs to hit all branches. */
+    for (int mode = 0; mode < 3; mode++) {
+        memset(matrix, 0, sizeof matrix);
+        if (mode == 0) {
+            for (int i = 0; i < NUM_BITS; i++)
+                matrix[(i >> 6)][i] = 1ULL << (i & 63);
+            matrix[0][0] |= 1ULL << 1;
+        } else if (mode == 1) {
+            memset(matrix, 0xff, sizeof matrix);
+            matrix[0][0] = 0;
+        } else {
+            srand(1);
+            build_graph_wm(matrix);
+            mark_root_wm(matrix);
+        }
+        scalar_live_set(expected, PASSES);
+        memset(result, 0xa5, sizeof result);
+        compute_live_set(result, PASSES);
+        ok = ok && !memcmp(result, expected, sizeof expected);
+        if (have_avx512) {
+            memset(result512, 0xa5, sizeof result512);
+            compute_live_set_avx512(result512, PASSES);
+            ok512 = ok512 && !memcmp(result512, expected, sizeof expected);
+        }
     }
 
     if (!ok || !ok512) {

@@ -31,8 +31,8 @@
  */
 
 #include "config.h"
-
 #include "peel.h"
+#include <string.h>
 
 /* clear bit i of row i of a SCRATCH copy only; the live graph keeps its
  * diagonal (metadata) -- the peel masks it instead of clearing it */
@@ -103,12 +103,33 @@ static int verify_properties(void)
     g[t].word[t >> 6] |= 1ULL << (t & 63);
 
     compute_live_set(&out, g, NUM_BITS);        /* live set = {root, t} */
-    return ok && popcount_words(out.word, ACTIVE_WORDS) == 2;
+    ok = ok && popcount_words(out.word, ACTIVE_WORDS) == 2;
+    if (peel512_available()) {
+        memset(&out, 0xa5, sizeof out);
+        compute_live_set_avx512(&out, g, NUM_BITS, 1);
+        ok = ok && popcount_words(out.word, ACTIVE_WORDS) == 2;
+        for (int i = 0; i < NUM_BITS; i++)
+            g[i].word[i >> 6] |= 1ULL << (i & 63);
+        memset(&out, 0xa5, sizeof out);
+        compute_live_set_avx512(&out, g, NUM_BITS, 1);
+        ok = ok && popcount_words(out.word, ACTIVE_WORDS) == 2;
+        g[NUM_BITS - 1].word[t >> 6] &= ~(1ULL << (t & 63));
+        memset(&out, 0xa5, sizeof out);
+        compute_live_set_avx512(&out, g, NUM_BITS, 1);
+        ok = ok && popcount_words(out.word, ACTIVE_WORDS) == 0;
+    }
+    return ok;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    srand(time(NULL));
+    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
+    if (argc > 1 && !verify_only) {
+        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
+        return 2;
+    }
+
+    srand(1);
     static Vector vectors[NUM_BITS];
     static Vector scratch[NUM_BITS];
     static Vector result_diag;
@@ -146,8 +167,10 @@ int main(void)
     int have_avx512 = peel512_available();
     if (have_avx512) {
         static Vector result_512;
+        memset(&result_512, 0xa5, sizeof result_512);
         compute_live_set_avx512(&result_512, vectors, PASSES, 1);
         ok_peel = ok_peel && words_equal(result_512.word, ref, ACTIVE_WORDS);
+        memset(&result_512, 0xa5, sizeof result_512);
         compute_live_set_avx512(&result_512, vectors, PASSES, 0);
         ok_peel = ok_peel && words_equal(result_512.word, result_diag.word, ACTIVE_WORDS);
     }
@@ -156,6 +179,17 @@ int main(void)
     extract_diagonal(diag_after, vectors);
     int ok_diag = words_equal(diag_saved, diag_after, ACTIVE_WORDS);
     int ok_prop = verify_properties();
+
+    if (!ok_peel || !ok_diag || !ok_prop) {
+        fprintf(stderr, "verify FAIL (peel=%d diag=%d prop=%d)\n",
+                ok_peel, ok_diag, ok_prop);
+        return 1;
+    }
+    if (verify_only) {
+        printf("bitvectors_nodiag %dx%d verify PASS (avx2=PASS avx512=%s diag=PASS prop=PASS)\n",
+               NUM_BITS, NUM_BITS, have_avx512 ? "PASS" : "SKIP");
+        return 0;
+    }
 
     int false_live = live_diag - live_nodiag;
 
@@ -245,5 +279,5 @@ int main(void)
            ok_prop ? "PASS" : "FAIL");
     print_bits(result_nodiag.word, NUM_BITS);
 
-    return 0;
+    return (ok_peel && ok_diag && ok_prop) ? 0 : 1;
 }

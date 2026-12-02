@@ -11,6 +11,12 @@
 #define N NUM_BITS
 #define W ACTIVE_WORDS
 
+static inline int avx512_available(void)
+{
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f");
+}
+
 static inline int gfni_available(void)
 {
     __builtin_cpu_init();
@@ -23,7 +29,7 @@ static inline int gfni_available(void)
 /* ------------------------------------------------------------------ */
 /*  Single column kernels                                              */
 /* ------------------------------------------------------------------ */
-__attribute__((noinline))
+__attribute__((target("avx2"), noinline))
 static void column_movemask(RefSet *restrict refs, int target)
 {
     int tw   = target >> 6;
@@ -39,8 +45,8 @@ static void column_movemask(RefSet *restrict refs, int target)
             __m256i b = _mm256_loadu_si256((const __m256i *)(src + k * 8 + 4));
             a = _mm256_sllv_epi64(a, vshift);
             b = _mm256_sllv_epi64(b, vshift);
-            int ma = _mm256_movemask_pd((__m256d)a);
-            int mb = _mm256_movemask_pd((__m256d)b);
+            int ma = _mm256_movemask_pd(_mm256_castsi256_pd(a));
+            int mb = _mm256_movemask_pd(_mm256_castsi256_pd(b));
             word |= (uint64_t)(unsigned)ma << (k * 8 + 0);
             word |= (uint64_t)(unsigned)mb << (k * 8 + 4);
         }
@@ -48,12 +54,9 @@ static void column_movemask(RefSet *restrict refs, int target)
     }
 }
 
-__attribute__((noinline))
+__attribute__((target("bmi2"), noinline))
 static void column_pext(RefSet *restrict refs, int target)
 {
-    for (int w = 0; w < W; w++)
-        refs[target][w] = 0;
-
     int jw = target >> 6;
     int jb = (target & 63) >> 3;
     int jm = target & 7;
@@ -84,9 +87,6 @@ static inline uint64_t transpose8x8(uint64_t x)
 __attribute__((noinline))
 static void column_swar(RefSet *restrict refs, int target)
 {
-    for (int w = 0; w < W; w++)
-        refs[target][w] = 0;
-
     int jw = target >> 6;
     int jb = (target & 63) >> 3;
     int tm = (target & 7) * 8;
@@ -98,6 +98,26 @@ static void column_swar(RefSet *restrict refs, int target)
         uint64_t At = transpose8x8(A);
         ((uint8_t *)&refs[target][R >> 6])[(R & 63) >> 3] =
             (uint8_t)((At >> tm) & 0xFF);
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void column_avx512(RefSet *restrict refs, int target)
+{
+    const uint64_t *col = pt[target >> 6];
+    const __m512i vbit = _mm512_set1_epi64((long long)(1ULL << (target & 63)));
+    for (int w = 0; w < W; w++) {
+        const uint64_t *src = &col[w * 64];
+        uint64_t word = 0;
+        word |= (uint64_t)_mm512_test_epi64_mask(_mm512_loadu_si512(src +  0), vbit) <<  0;
+        word |= (uint64_t)_mm512_test_epi64_mask(_mm512_loadu_si512(src +  8), vbit) <<  8;
+        word |= (uint64_t)_mm512_test_epi64_mask(_mm512_loadu_si512(src + 16), vbit) << 16;
+        word |= (uint64_t)_mm512_test_epi64_mask(_mm512_loadu_si512(src + 24), vbit) << 24;
+        word |= (uint64_t)_mm512_test_epi64_mask(_mm512_loadu_si512(src + 32), vbit) << 32;
+        word |= (uint64_t)_mm512_test_epi64_mask(_mm512_loadu_si512(src + 40), vbit) << 40;
+        word |= (uint64_t)_mm512_test_epi64_mask(_mm512_loadu_si512(src + 48), vbit) << 48;
+        word |= (uint64_t)_mm512_test_epi64_mask(_mm512_loadu_si512(src + 56), vbit) << 56;
+        refs[target][w] = word;
     }
 }
 
@@ -133,7 +153,7 @@ static void full_swar(RefSet *restrict refs)
     }
 }
 
-__attribute__((noinline))
+__attribute__((target("bmi2"), noinline))
 static void full_pext(RefSet *restrict refs)
 {
     for (int R = 0; R < N; R += 8) {
@@ -267,8 +287,13 @@ static void full_gfni(RefSet *restrict refs)
                     out[j]     = _mm512_shuffle_i64x2(c[j], c[j + 4], 0x88);
                     out[j + 4] = _mm512_shuffle_i64x2(c[j], c[j + 4], 0xdd);
                 }
-                for (int lane = 0; lane < 8; ++lane)
-                    _mm512_mask_storeu_epi64(&refs[cw * 64 + 2 * k + col_off[lane]][rw0], smask, out[lane]);
+                if (nw == 8) {
+                    for (int lane = 0; lane < 8; ++lane)
+                        _mm512_storeu_si512(&refs[cw * 64 + 2 * k + col_off[lane]][rw0], out[lane]);
+                } else {
+                    for (int lane = 0; lane < 8; ++lane)
+                        _mm512_mask_storeu_epi64(&refs[cw * 64 + 2 * k + col_off[lane]][rw0], smask, out[lane]);
+                }
             }
 #endif
         }
@@ -336,9 +361,10 @@ int main(int argc, char **argv)
     }
 
     srand(1);
-    static RefSet refs[NUM_BITS];
+    _Alignas(64) static RefSet refs[NUM_BITS];
     build_points_to_matrix();
 
+    int have_avx512 = avx512_available();
     int have_gfni = gfni_available();
     if (verify_only) {
         full_fn fns[] = { full_movemask, full_pext, full_swar, full_stream_avx2 };
@@ -351,6 +377,27 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
+        typedef void (*col_fn)(RefSet *, int);
+        col_fn cfns[] = { column_pext, column_swar };
+        const char *cnames[] = { "column_pext", "column_swar" };
+        for (size_t k = 0; k < sizeof cfns / sizeof cfns[0]; k++) {
+            memset(refs, 0xa5, sizeof refs);
+            for (int target = 0; target < N; target++)
+                cfns[k](refs, target);
+            if (!verify_pointed_by(refs)) {
+                fprintf(stderr, "FAIL %s\n", cnames[k]);
+                return 1;
+            }
+        }
+        if (have_avx512) {
+            memset(refs, 0xa5, sizeof refs);
+            for (int target = 0; target < N; target++)
+                column_avx512(refs, target);
+            if (!verify_pointed_by(refs)) {
+                fprintf(stderr, "FAIL column_avx512\n");
+                return 1;
+            }
+        }
         if (have_gfni) {
             memset(refs, 0xa5, sizeof refs);
             full_gfni(refs);
@@ -359,8 +406,8 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
-        printf("transpose %dx%d verify PASS (avx2/swar/pext=PASS gfni=%s)\n",
-               N, N, have_gfni ? "PASS" : "SKIP");
+        printf("transpose %dx%d verify PASS (avx2/swar/pext=PASS col512=%s gfni=%s)\n",
+               N, N, have_avx512 ? "PASS" : "SKIP", have_gfni ? "PASS" : "SKIP");
         return 0;
     }
 
@@ -378,6 +425,10 @@ int main(int argc, char **argv)
     BENCH_COL("column movemask", column_movemask(refs, target));
     BENCH_COL("column pext",     column_pext(refs, target));
     BENCH_COL("column swar",     column_swar(refs, target));
+    if (have_avx512)
+        BENCH_COL("column avx512", column_avx512(refs, target));
+    else
+        printf("%-16s SKIP (requires AVX512F)\n", "column avx512");
     printf("\n");
 
     int full_runs = RUNS / N + 1;

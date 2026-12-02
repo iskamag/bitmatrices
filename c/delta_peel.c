@@ -20,6 +20,7 @@
 /* ------------------------------------------------------------------ */
 /*  AVX2 row union (unmasked: forward marking intersects with ~seen)   */
 /* ------------------------------------------------------------------ */
+__attribute__((target("avx2")))
 static inline void or_rows(uint64_t *restrict acc,
                            const Vector *restrict vecs,
                            const uint64_t *restrict sel)
@@ -56,7 +57,7 @@ static inline int any_nonzero(const uint64_t *w)
     return 0;
 }
 
-__attribute__((noinline))
+__attribute__((target("avx2"), noinline))
 static int delta_peel(uint64_t *restrict new_active,
                       const Vector *restrict mat,
                       const uint64_t *restrict old_active,
@@ -70,10 +71,8 @@ static int delta_peel(uint64_t *restrict new_active,
         new_active[j] = old_active[j];
         seen[j] = old_active[j];
     }
-    for (int j = ACTIVE_WORDS; j < ROW_WORDS; j++) {
-        new_active[j] = 0;
+    for (int j = ACTIVE_WORDS; j < ROW_WORDS; j++)
         seen[j] = ~0ULL;
-    }
 
     or_rows(frontier, delta, old_active);
     for (int j = 0; j < ROW_WORDS; j++)
@@ -185,12 +184,14 @@ int main(int argc, char **argv)
         full_words[k] = full_result.word[k];
     int full_live = popcount_words(full_words, ACTIVE_WORDS);
 
+    memset(delta_active, 0xa5, sizeof delta_active);
     int dp_passes = delta_peel(delta_active, matrix, old_active, delta);
     int ok = words_equal(delta_active, full_words, ACTIVE_WORDS);
 
     int have_avx512 = peel512_available();
     int dp512_passes = 0, ok512 = 1;
     if (have_avx512) {
+        memset(delta512_active, 0xa5, sizeof delta512_active);
         dp512_passes = delta_peel_avx512(delta512_active, matrix, old_active, delta);
         ok512 = words_equal(delta512_active, delta_active, ACTIVE_WORDS) &&
                 dp512_passes == dp_passes;

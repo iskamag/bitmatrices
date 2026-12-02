@@ -203,16 +203,27 @@ int main(int argc, char **argv)
     compute_live_set(&result, vectors, PASSES);
     init_offset_tables();
 
-    scalar_offset_table(ref_offsets, result.word);
-    compute_offset_table(offsets, result.word);
-    int ok = !memcmp(offsets, ref_offsets, sizeof ref_offsets);
-
     int have_avx512 = avx512_offset_available();
-    int ok512 = 1;
-    if (have_avx512) {
-        compute_offset_table_avx512(offsets512, result.word);
-        ok512 = !memcmp(offsets512, ref_offsets, sizeof ref_offsets);
+    int ok = 1, ok512 = 1;
+    uint64_t cases[4][ACTIVE_WORDS];
+    for (int w = 0; w < ACTIVE_WORDS; w++) {
+        cases[0][w] = result.word[w];
+        cases[1][w] = 0ULL;
+        cases[2][w] = ~0ULL;
+        cases[3][w] = 0x5555555555555555ULL;
     }
+    for (int c = 0; c < 4; c++) {
+        scalar_offset_table(ref_offsets, cases[c]);
+        memset(offsets, 0xa5, sizeof offsets);
+        compute_offset_table(offsets, cases[c]);
+        ok = ok && !memcmp(offsets, ref_offsets, sizeof ref_offsets);
+        if (have_avx512) {
+            memset(offsets512, 0xa5, sizeof offsets512);
+            compute_offset_table_avx512(offsets512, cases[c]);
+            ok512 = ok512 && !memcmp(offsets512, ref_offsets, sizeof ref_offsets);
+        }
+    }
+    compute_offset_table(offsets, result.word);
 
     if (!ok || !ok512) {
         fprintf(stderr, "verify FAIL (lut=%d avx512=%d)\n", ok, ok512);
@@ -254,7 +265,7 @@ int main(int argc, char **argv)
         double sec512 = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
         printf("%-16s %10.3f %12.1f\n", "BITALG AVX-512", sec512, (sec512 / RUNS) * 1e9);
     } else {
-        printf("%-16s SKIP (requires AVX512F+BW+BITALG+POPCNT)\n", "BITALG AVX-512");
+        printf("%-16s SKIP (requires AVX512F+VL+BW+BITALG+POPCNT)\n", "BITALG AVX-512");
     }
 
     printf("offset sum   : %u\n", sum);

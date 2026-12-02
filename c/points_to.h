@@ -1,8 +1,6 @@
 /* points_to.h
  *
- * The points-to matrix and its generator, shared by the transpose
- * experiments (translate, translate_bmi2).  SoA word-major:
- * pt[w][i] = word w of object i's row.
+ * Word-major points-to matrix helpers (SoA: pt[w][i] = word w of object i).
  */
 #ifndef POINTS_TO_H
 #define POINTS_TO_H
@@ -45,7 +43,6 @@ static inline void build_points_to_matrix(void)
 {
     for (int i = 0; i < NUM_BITS; i++) {
         int range = i + 1;
-        if (range > NUM_BITS) range = NUM_BITS;
         int max = SET_BITS < range ? SET_BITS : range;
         int set = 0;
         while (set < max) {

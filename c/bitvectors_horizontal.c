@@ -174,10 +174,12 @@ int main(int argc, char **argv)
 
     int ok_avx2 = 1, ok_avx512 = 1;
     if (have_avx2) {
+        memset(result, 0xa5, sizeof result);
         compute_live_set(result, refs, PASSES);
         ok_avx2 = !memcmp(result, expected, sizeof result);
     }
     if (have_avx512) {
+        memset(result, 0xa5, sizeof result);
         compute_live_set_avx512(result, tiles, PASSES);
         ok_avx512 = !memcmp(result, expected, sizeof result);
     }

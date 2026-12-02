@@ -30,19 +30,11 @@
 #define PASSES      5
 #endif
 
-#ifndef RUNS_COL
-#define RUNS_COL    3000000
-#endif
-
-#ifndef RUNS_FULL
-#define RUNS_FULL   20000
-#endif
-
 #define ACTIVE_WORDS   (NUM_BITS / 64)
 #define VEC_WORDS      (NUM_BITS / 64)
 
-#if ((NUM_BITS % 64) != 0)
-#error "expect NUM_BITS to be a multiple of 64"
+#if (NUM_BITS <= 0 || (NUM_BITS % 64) != 0)
+#error "expect NUM_BITS to be a positive multiple of 64"
 #endif
 
 

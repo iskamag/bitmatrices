@@ -1,21 +1,12 @@
 #include "config.h"
-
 #include "peel.h"
+#include <string.h>
 
-/* ------------------------------------------------------------------ */
-/*  one Vector = one row of the reference graph (objects referenced   */
-/*  by a single source object).  Stored as 256-bit AVX2 chunks.       */
-/* ------------------------------------------------------------------ */
-/* ------------------------------------------------------------------ */
-/*  dense fast-path: OR 64 vectors with 4 interleaved accumulators    */
-/*  to hide the 3-cycle vpor latency.                                 */
-/* ------------------------------------------------------------------ */
-/* ------------------------------------------------------------------ */
-/*  compaction offsets:                                               */
-/*    for a live object i, offsets[i] is old_index - new_index after  */
-/*    compacting the live objects while preserving allocation order.  */
-/*    Dead entries carry the same prefix shift at that point.         */
-/* ------------------------------------------------------------------ */
+#if NUM_BITS > 65536
+#error "uint16_t compaction offsets require NUM_BITS <= 65536"
+#endif
+
+/* Compaction offsets: for live object i, offsets[i] = old_index - new_index. */
 typedef union {
   __m256i vec;
   uint16_t lane[16];
@@ -38,15 +29,17 @@ static void init_offset_tables(void)
   }
 }
 
+__attribute__((target("avx2")))
 static void compute_offset_table(uint16_t *restrict offsets,
                                  const uint64_t *restrict live_set)
 {
-  const uint16_t *live_halves = (const uint16_t *)live_set;
+  const uint8_t *bytes = (const uint8_t *)live_set;
   int dead_before = 0;
 
   for (int i = 0; i < NUM_BITS / 16; i += 2) {
-    uint16_t bits0 = live_halves[i + 0];
-    uint16_t bits1 = live_halves[i + 1];
+    uint16_t bits0, bits1;
+    memcpy(&bits0, bytes + (i + 0) * 2, sizeof bits0);
+    memcpy(&bits1, bytes + (i + 1) * 2, sizeof bits1);
     int dead0 = dead_count16_table[bits0];
     __m256i base0 = _mm256_set1_epi16((short)dead_before);
     __m256i base1 = _mm256_set1_epi16((short)(dead_before + dead0));
@@ -59,27 +52,88 @@ static void compute_offset_table(uint16_t *restrict offsets,
   }
 }
 
-/* ------------------------------------------------------------------ */
-/*  vertical live-set:                                                */
-/*    OR every active vector into the result, then mask the dead.     */
-/* ------------------------------------------------------------------ */
-
-/* ------------------------------------------------------------------ */
-
-int main(void)
+static void scalar_offset_table(uint16_t *out, const uint64_t *live)
 {
-  srand(time(NULL));
+  uint16_t dead = 0;
+  for (int i = 0; i < NUM_BITS; i++) {
+    out[i] = dead;
+    if (!((live[i >> 6] >> (i & 63)) & 1))
+      dead++;
+  }
+}
+
+static void scalar_live_set_masked(uint64_t *out, const Vector *vecs, int passes)
+{
+  uint64_t active[ACTIVE_WORDS];
+  for (int j = 0; j < ACTIVE_WORDS; j++)
+    active[j] = out[j] = ~0ULL;
+  for (int p = 0; p < passes; p++) {
+    uint64_t acc[ACTIVE_WORDS] = {0};
+    for (int i = 0; i < NUM_BITS; i++) {
+      if ((active[i >> 6] >> (i & 63)) & 1) {
+        for (int j = 0; j < ACTIVE_WORDS; j++) {
+          uint64_t w = vecs[i].word[j];
+          if (j == (i >> 6))
+            w &= ~(1ULL << (i & 63));
+          acc[j] |= w;
+        }
+      }
+    }
+    for (int j = 0; j < ACTIVE_WORDS; j++) {
+      out[j] = acc[j];
+      active[j] &= acc[j];
+    }
+  }
+}
+
+int main(int argc, char **argv)
+{
+  int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
+  if (argc > 1 && !verify_only) {
+    fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
+    return 2;
+  }
+
+  srand(1);
   static Vector vectors[NUM_BITS];
   static Vector result;
-  uint16_t offsets[NUM_BITS];
+  uint16_t offsets[NUM_BITS], ref_offsets[NUM_BITS];
+  uint64_t ref_live[ACTIVE_WORDS];
   unsigned offset_sum = 0;
 
-      build_graph(vectors);
-
-  /* object N-1 is root, always alive */
-    mark_root_rows(vectors);
-
+  build_graph(vectors);
+  mark_root_rows(vectors);
   init_offset_tables();
+
+  scalar_live_set_masked(ref_live, vectors, PASSES);
+  memset(&result, 0xa5, sizeof result);
+  compute_live_set(&result, vectors, PASSES);
+  int ok_avx2 = words_equal(result.word, ref_live, ACTIVE_WORDS);
+
+  int have_avx512 = peel512_available();
+  int ok_avx512 = 1;
+  static Vector result512;
+  if (have_avx512) {
+    memset(&result512, 0xa5, sizeof result512);
+    compute_live_set_avx512(&result512, vectors, PASSES, 1);
+    ok_avx512 = words_equal(result512.word, ref_live, ACTIVE_WORDS);
+  }
+
+  scalar_offset_table(ref_offsets, ref_live);
+  memset(offsets, 0xa5, sizeof offsets);
+  compute_offset_table(offsets, ref_live);
+  int ok_off = !memcmp(offsets, ref_offsets, sizeof ref_offsets);
+
+  if (!ok_avx2 || !ok_avx512 || !ok_off) {
+    fprintf(stderr, "verify FAIL (avx2=%d avx512=%d offsets=%d)\n",
+            ok_avx2, ok_avx512, ok_off);
+    return 1;
+  }
+  if (verify_only) {
+    printf("bitvectors %dx%d verify PASS (avx2=PASS avx512=%s offsets=PASS)\n",
+           NUM_BITS, NUM_BITS, have_avx512 ? "PASS" : "SKIP");
+    return 0;
+  }
 
   struct timespec live_t0, live_t1, offset_t0, offset_t1;
 
@@ -90,11 +144,8 @@ int main(void)
   }
   clock_gettime(CLOCK_MONOTONIC, &live_t1);
 
-  int have_avx512 = peel512_available();
   double live512_sec = 0.0;
-  int ok_avx512 = 1;
   if (have_avx512) {
-    static Vector result512;
     struct timespec t512_0, t512_1;
     clock_gettime(CLOCK_MONOTONIC, &t512_0);
     for (int run = 0; run < RUNS; run++) {
@@ -104,7 +155,6 @@ int main(void)
     clock_gettime(CLOCK_MONOTONIC, &t512_1);
     live512_sec = (t512_1.tv_sec - t512_0.tv_sec) +
                   (t512_1.tv_nsec - t512_0.tv_nsec) / 1e9;
-    ok_avx512 = words_equal(result.word, result512.word, ACTIVE_WORDS);
   }
 
   clock_gettime(CLOCK_MONOTONIC, &offset_t0);
