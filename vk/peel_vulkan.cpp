@@ -5,18 +5,8 @@
 // active bitmap stays uniform in SGPRs (zero LDS, zero barriers).
 //
 // Build: make vk  (or vk/build_and_run.sh)
-#include <tart/tart.hpp>
-
-#include <algorithm>
+#include "vk_common.hpp"
 #include <array>
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <stdexcept>
-#include <string>
-#include <vector>
 
 using Matrix = std::array<uint64_t, 256 * 4>;   // points-to rows, 4 x u64
 using Refs = std::array<uint32_t, 256 * 8>;     // pointed-by rows, 8 x u32
@@ -115,28 +105,16 @@ void main()
 }
 )GLSL";
 
-static std::string expand(const std::string &tpl, const std::string &token,
-                          const std::string &value)
-{
-    std::string out = tpl;
-    for (size_t at = out.find(token); at != std::string::npos; at = out.find(token, at))
-        out.replace(at, token.size(), value);
-    return out;
-}
-
 static std::string peel_source(unsigned subgroup_size, unsigned passes, bool guarded)
 {
-    std::string src = expand(kPeelShader, "$SG$", std::to_string(subgroup_size));
-    src = expand(src, "$PASSES$", std::to_string(passes));
-    src = expand(src, "$FIRST_SEED$", guarded ? "seed_words[0]" : "0xffffffffu");
-    return expand(src, "$NEXT_SEED$",
-                  guarded ? "seed_words[(run + 1u) & 31u]" : "0xffffffffu");
+    std::string src = vk_expand(kPeelShader, "$SG$", std::to_string(subgroup_size));
+    src = vk_expand(src, "$PASSES$", std::to_string(passes));
+    src = vk_expand(src, "$FIRST_SEED$", guarded ? "seed_words[0]" : "0xffffffffu");
+    return vk_expand(src, "$NEXT_SEED$",
+                     guarded ? "seed_words[(run + 1u) & 31u]" : "0xffffffffu");
 }
 
 // ----------------------------------------------------------------- graphs ---
-
-static uint32_t random_word(uint32_t &state)
-{ state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; }
 
 static void edge(Matrix &rows, int from, int to)
 { rows[from * 4 + to / 64] |= uint64_t(1) << (to % 64); }
@@ -186,9 +164,9 @@ static Matrix graph(int kind, uint32_t seed)
         if (kind == 3 && i < 255) edge(rows, i, i + 1);
         if (kind == 4 && i > 0) edge(rows, i, i - 1);
         if (kind == 5) for (int w = 0; w < 4; ++w) rows[i * 4 + w] = ~uint64_t(0);
-        if (kind == 6) for (int j = 0; j < 8; ++j) edge(rows, i, random_word(seed) % (i + 1));
+        if (kind == 6) for (int j = 0; j < 8; ++j) edge(rows, i, vk_xorshift(seed) % (i + 1));
         if (kind == 7 || kind == 8)
-            for (int j = 0; j < (kind == 7 ? 2 : 32); ++j) edge(rows, i, random_word(seed) % kNodes);
+            for (int j = 0; j < (kind == 7 ? 2 : 32); ++j) edge(rows, i, vk_xorshift(seed) % kNodes);
     }
     return rows;
 }
@@ -215,8 +193,8 @@ static Matrix research_graph(int kind, uint32_t seed)
         uint32_t state = seed;
         for (int i = 0; i < kNodes; ++i)
             for (int w = 0; w < 4; ++w)
-                if (random_word(state) & 1) {
-                    uint64_t lo = random_word(state), hi = random_word(state);
+                if (vk_xorshift(state) & 1) {
+                    uint64_t lo = vk_xorshift(state), hi = vk_xorshift(state);
                     rows[i * 4 + w] = lo | (hi << 32);
                 }
     }
@@ -376,68 +354,21 @@ int main(int argc, char **argv)
 
 static int run(int argc, char **argv)
 {
-    uint32_t runs = 128000;
-    uint32_t forced_sg = 0;
-    bool verify_only = false;
-    bool guarded = true;
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--verify-only") == 0) { verify_only = true; continue; }
-        if (strcmp(argv[i], "--unguarded") == 0) { guarded = false; continue; }
-        if (strncmp(argv[i], "--sg=", 5) == 0) {
-            char *end = nullptr;
-            long v = strtol(argv[i] + 5, &end, 10);
-            if (*end || (v != 32 && v != 64)) {
-                fprintf(stderr, "invalid --sg value (expected 32 or 64)\n");
-                return 1;
-            }
-            forced_sg = uint32_t(v);
-            continue;
-        }
-        char *end = nullptr;
-        long value = strtol(argv[i], &end, 10);
-        if (*end || value < 1 || value > 100000000) {
-            fprintf(stderr, "usage: %s [runs] [--sg=32|64] [--verify-only] [--unguarded]\n", argv[0]);
-            return 1;
-        }
-        runs = uint32_t(value);
-    }
-
-    tart::Instance instance;
-    if (instance.getNumDevices() == 0) { fprintf(stderr, "no Vulkan device\n"); return 1; }
-    tart::device_ptr device = instance.getDevice(0);
-    const auto &meta = device->getMetadata();
-    unsigned sg = forced_sg ? forced_sg : meta.subgroupSize;
-    uint32_t req_sg = 0;
-    if (forced_sg) {
-        if (!meta.subgroupSizeControl) {
-            fprintf(stderr, "device does not support VK_EXT_subgroup_size_control\n");
-            return 1;
-        }
-        if (forced_sg < meta.minSubgroupSize || forced_sg > meta.maxSubgroupSize) {
-            fprintf(stderr, "requested subgroup size %u outside device range [%u, %u]\n",
-                    forced_sg, meta.minSubgroupSize, meta.maxSubgroupSize);
-            return 1;
-        }
-        req_sg = forced_sg;
-    } else if (meta.subgroupSizeControl &&
-               sg >= meta.minSubgroupSize && sg <= meta.maxSubgroupSize) {
-        req_sg = sg;
-    }
-    if (sg != 32 && sg != 64) {
-        fprintf(stderr, "unsupported subgroup size %u (need 32 or 64)\n", sg);
+    VkArgs args{128000};
+    if (!parse_vk_args(argc, argv, args, true))
         return 1;
-    }
-    printf("%s, subgroup size %u%s, vulkan %u.%u\n", meta.name().c_str(), sg,
-           req_sg ? " (required)" : "",
-           VK_VERSION_MAJOR(meta.physicalDeviceProperties.apiVersion),
-           VK_VERSION_MINOR(meta.physicalDeviceProperties.apiVersion));
+    VkCtx ctx;
+    if (!init_vk_ctx(ctx, args.forced_sg))
+        return 1;
+    printf("%s, subgroup size %u%s, vulkan %u.%u\n", ctx.name.c_str(), ctx.sg,
+           ctx.req_sg ? " (required)" : "", ctx.api_major, ctx.api_minor);
 
-    if (!guarded)
+    if (!args.guarded)
         printf("--unguarded: repetition peel is loop-invariant; check the ISA to be "
                "sure the driver kept it in the loop\n");
-    Peel peel(device, sg, req_sg, guarded);
+    Peel peel(ctx.dev, ctx.sg, ctx.req_sg, args.guarded);
     int rc = verify(peel);
-    if (rc == 0 && !verify_only)
-        bench(peel, runs);
+    if (rc == 0 && !args.verify_only)
+        bench(peel, args.runs);
     return rc;
 }

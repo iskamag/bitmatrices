@@ -141,11 +141,7 @@ static int delta_peel_avx512(uint64_t *restrict out,
 
 int main(int argc, char **argv)
 {
-    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
-    if (argc > 1 && !verify_only) {
-        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
-        return 2;
-    }
+    int verify_only = parse_verify_only(argc, argv);
 
     srand(1);
     static Vector matrix[NUM_BITS];
@@ -207,24 +203,10 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < RUNS; run++) {
-        compute_live_set(&full_result, matrix, PASSES);
-        asm volatile("" : : "m"(full_result) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double full_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double full_ns = (full_sec / RUNS) * 1e9;
-
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < RUNS; run++) {
-        delta_peel(delta_active, matrix, old_active, delta);
-        asm volatile("" : : "m"(delta_active) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double dp_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double dp_ns = (dp_sec / RUNS) * 1e9;
+    double full_sec = BENCH_SEC(RUNS, full_result,
+                                compute_live_set(&full_result, matrix, PASSES));
+    double dp_sec = BENCH_SEC(RUNS, delta_active,
+                              delta_peel(delta_active, matrix, old_active, delta));
 
     printf("delta_peel : incremental live-set from write-barrier delta\n");
     printf("%dx%d, %d delta edges (%d applied from live sources)\n\n",
@@ -232,21 +214,15 @@ int main(int argc, char **argv)
     printf("%-16s %10s %12s %10s %10s\n",
            "phase", "time(s)", "runs/sec", "ns/run", "passes");
     printf("%-16s %10.3f %12.0f %10.1f %10d\n",
-           "full re-peel", full_sec, RUNS / full_sec, full_ns, PASSES);
+           "full re-peel", full_sec, RUNS / full_sec, (full_sec / RUNS) * 1e9, PASSES);
     printf("%-16s %10.3f %12.0f %10.1f %10d\n",
-           "delta AVX2", dp_sec, RUNS / dp_sec, dp_ns, dp_passes);
+           "delta AVX2", dp_sec, RUNS / dp_sec, (dp_sec / RUNS) * 1e9, dp_passes);
 
     if (have_avx512) {
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (int run = 0; run < RUNS; run++) {
-            delta_peel_avx512(delta512_active, matrix, old_active, delta);
-            asm volatile("" : : "m"(delta512_active) : "memory");
-        }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double dp512_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-        double dp512_ns = (dp512_sec / RUNS) * 1e9;
+        double dp512_sec = BENCH_SEC(RUNS, delta512_active,
+                                     delta_peel_avx512(delta512_active, matrix, old_active, delta));
         printf("%-16s %10.3f %12.0f %10.1f %10d\n",
-               "delta AVX-512", dp512_sec, RUNS / dp512_sec, dp512_ns, dp512_passes);
+               "delta AVX-512", dp512_sec, RUNS / dp512_sec, (dp512_sec / RUNS) * 1e9, dp512_passes);
     } else {
         printf("%-16s SKIP (requires AVX512F+VL)\n", "delta AVX-512");
     }

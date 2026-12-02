@@ -123,11 +123,7 @@ static int verify_properties(void)
 
 int main(int argc, char **argv)
 {
-    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
-    if (argc > 1 && !verify_only) {
-        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
-        return 2;
-    }
+    int verify_only = parse_verify_only(argc, argv);
 
     srand(1);
     static Vector vectors[NUM_BITS];
@@ -194,45 +190,20 @@ int main(int argc, char **argv)
     int false_live = live_diag - live_nodiag;
 
     /* benchmark peels */
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < RUNS; run++) {
-        compute_live_set(&result_nodiag, vectors, PASSES);
-        asm volatile("" : : "m"(result_nodiag) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double m_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-
-    double m512_sec = 0.0;
-    if (have_avx512) {
-        static Vector result_512;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (int run = 0; run < RUNS; run++) {
-            compute_live_set_avx512(&result_512, vectors, PASSES, 1);
-            asm volatile("" : : "m"(result_512) : "memory");
-        }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        m512_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    }
-
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < RUNS; run++) {
-        compute_live_set_raw(&result_diag, vectors, PASSES);
-        asm volatile("" : : "m"(result_diag) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double r_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-
-    /* scratch peel: full per-cycle cost, clear-copy included */
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < RUNS; run++) {
+    double m_sec = BENCH_SEC(RUNS, result_nodiag,
+                             compute_live_set(&result_nodiag, vectors, PASSES));
+    static Vector result_512;
+    double m512_sec = have_avx512
+        ? BENCH_SEC(RUNS, result_512,
+                    compute_live_set_avx512(&result_512, vectors, PASSES, 1))
+        : 0.0;
+    double r_sec = BENCH_SEC(RUNS, result_diag,
+                             compute_live_set_raw(&result_diag, vectors, PASSES));
+    double s_sec = BENCH_SEC(RUNS, result_scratch, {
         copy_words(scratch[0].word, vectors[0].word, NUM_BITS * ROW_WORDS);
         clear_diagonal(scratch);
         compute_live_set_raw(&result_scratch, scratch, PASSES);
-        asm volatile("" : : "m"(result_scratch) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double s_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    });
 
     double m_ns_run = (m_sec / RUNS) * 1e9, m_ns_pass = m_ns_run / PASSES;
     double r_ns_run = (r_sec / RUNS) * 1e9, r_ns_pass = r_ns_run / PASSES;

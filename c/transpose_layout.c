@@ -163,21 +163,6 @@ static void transpose_and_peel_avx512(uint64_t *restrict out,
     compute_live_set_avx512_from(out, dst, seed, passes - 1, 0);
 }
 
-static void scalar_live_set(uint64_t *restrict out, int passes)
-{
-    for (int w = 0; w < ACTIVE_WORDS; w++)
-        out[w] = UINT64_MAX;
-    for (int p = 0; p < passes; p++) {
-        uint64_t next[ACTIVE_WORDS] = {0};
-        for (int i = 0; i < NUM_BITS; i++)
-            if ((out[i >> 6] >> (i & 63)) & 1)
-                for (int w = 0; w < VEC_WORDS; w++)
-                    next[w] |= matrix[w][i];
-        for (int w = 0; w < ACTIVE_WORDS; w++)
-            out[w] &= next[w];
-    }
-}
-
 static int verify_layout(const Vector *vectors)
 {
     for (int i = 0; i < NUM_BITS; i++)
@@ -189,11 +174,7 @@ static int verify_layout(const Vector *vectors)
 
 int main(int argc, char **argv)
 {
-    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
-    if (argc > 1 && !verify_only) {
-        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
-        return 2;
-    }
+    int verify_only = parse_verify_only(argc, argv);
 
     srand(1);
     static Vector vectors[NUM_BITS];
@@ -207,7 +188,8 @@ int main(int argc, char **argv)
     memset(vectors, 0xa5, sizeof vectors);
     transpose_layout(vectors);
     int tr_ok = verify_layout(vectors);
-    scalar_live_set(ref, PASSES);
+    scalar_live_set_wm(ref, matrix, PASSES);
+    memset(&result, 0xa5, sizeof result);
     compute_live_set_raw(&result, vectors, PASSES);
     int live_ok = words_equal(result.word, ref, ACTIVE_WORDS);
 
@@ -219,6 +201,7 @@ int main(int argc, char **argv)
         tr512_ok = verify_layout(vectors);
 
         memset(vectors, 0xa5, sizeof vectors);
+        memset(out512, 0xa5, sizeof out512);
         transpose_and_peel_avx512(out512, vectors, PASSES);
         fused_ok = verify_layout(vectors) && words_equal(out512, ref, ACTIVE_WORDS);
     }
@@ -234,22 +217,8 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < RUNS; run++) {
-        transpose_layout(vectors);
-        asm volatile("" : : "m"(vectors) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double tr_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < RUNS; run++) {
-        compute_live_set_raw(&result, vectors, PASSES);
-        asm volatile("" : : "m"(result) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double live_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double tr_sec = BENCH_SEC(RUNS, vectors, transpose_layout(vectors));
+    double live_sec = BENCH_SEC(RUNS, result, compute_live_set_raw(&result, vectors, PASSES));
 
     double graph_kb = (double)NUM_BITS * sizeof(Vector) / 1024.0;
     printf("transpose_layout : word-major -> row-contiguous + raw peel (%dx%d, %.1f KB)\n\n",
@@ -261,22 +230,9 @@ int main(int argc, char **argv)
            "peel raw AVX2", live_sec, RUNS / live_sec, (live_sec / RUNS) * 1e9);
 
     if (have_avx512) {
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (int run = 0; run < RUNS; run++) {
-            transpose_layout_avx512(vectors);
-            asm volatile("" : : "m"(vectors) : "memory");
-        }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double tr512_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (int run = 0; run < RUNS; run++) {
-            transpose_and_peel_avx512(out512, vectors, PASSES);
-            asm volatile("" : : "m"(vectors), "m"(out512) : "memory");
-        }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double fused_sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-
+        double tr512_sec = BENCH_SEC(RUNS, vectors, transpose_layout_avx512(vectors));
+        double fused_sec = BENCH_SEC(RUNS, out512,
+                                     transpose_and_peel_avx512(out512, vectors, PASSES));
         printf("%-18s %10.3f %12.0f %12.1f\n",
                "transpose AVX-512", tr512_sec, RUNS / tr512_sec, (tr512_sec / RUNS) * 1e9);
         printf("%-18s %10.3f %12.0f %12.1f\n",

@@ -6,18 +6,8 @@
 //   - ballot:    32-step subgroupBallot bit extraction per 32-row tile
 //
 // Build: make vk
-#include <tart/tart.hpp>
-
-#include <algorithm>
+#include "vk_common.hpp"
 #include <array>
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <stdexcept>
-#include <string>
-#include <vector>
 
 static constexpr int kNodes = 256;
 static constexpr int kWords32 = kNodes / 32;  // 8 u32 words per 256-bit row
@@ -156,22 +146,11 @@ void main()
 }
 )GLSL";
 
-static std::string expand(const std::string &tpl, const std::string &tok, const std::string &val)
-{
-    std::string s = tpl;
-    for (size_t p = s.find(tok); p != std::string::npos; p = s.find(tok, p))
-        s.replace(p, tok.size(), val);
-    return s;
-}
-
-static uint32_t xorshift(uint32_t &s)
-{ s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
-
 static Matrix32 make_matrix(uint32_t seed)
 {
     Matrix32 m{};
     for (uint32_t &w : m)
-        w = xorshift(seed);
+        w = vk_xorshift(seed);
     return m;
 }
 
@@ -200,7 +179,7 @@ struct Runner
         guard_buf = dev->allocateBuffer(32 * sizeof(uint32_t));
         std::vector<uint32_t> zeros(32, 0u);
         guard_buf->copyIn(zeros.data(), zeros.size() * sizeof(uint32_t));
-        auto mod = dev->compileGLSL(expand(src, "$SG$", std::to_string(sg)));
+        auto mod = dev->compileGLSL(vk_expand(src, "$SG$", std::to_string(sg)));
         pipe = dev->createPipeline(mod, "main", {}, {}, req_sg);
     }
 
@@ -227,79 +206,29 @@ struct Runner
     double bench(Matrix32 in, uint32_t runs)
     {
         in_buf->copyIn(in.data(), in.size() * sizeof(uint32_t));
-        auto run_once = [&](uint32_t n) {
+        return vk_bench_median_ns(runs, [&](uint32_t n) {
             std::vector<uint8_t> pc(sizeof(uint32_t));
             std::memcpy(pc.data(), &n, sizeof(uint32_t));
             dev->enqueuePipeline(pipe, {1, 1, 1}, {in_buf, out_buf, guard_buf}, pc);
             dev->sync();
-        };
-        run_once(1000);
-        std::vector<double> samples;
-        for (int s = 0; s < 7; ++s) {
-            auto t0 = std::chrono::steady_clock::now();
-            run_once(runs);
-            auto t1 = std::chrono::steady_clock::now();
-            samples.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count() / runs);
-        }
-        std::sort(samples.begin(), samples.end());
-        return samples[3];
+        });
     }
 };
 
 static int run_app(int argc, char **argv)
 {
-    uint32_t runs = 32000;
-    uint32_t forced_sg = 0;
-    bool verify_only = false;
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--verify-only") == 0) { verify_only = true; continue; }
-        if (strncmp(argv[i], "--sg=", 5) == 0) {
-            char *end = nullptr;
-            long v = strtol(argv[i] + 5, &end, 10);
-            if (*end || (v != 32 && v != 64)) {
-                fprintf(stderr, "invalid --sg value (expected 32 or 64)\n");
-                return 1;
-            }
-            forced_sg = uint32_t(v);
-            continue;
-        }
-        char *end = nullptr;
-        long value = strtol(argv[i], &end, 10);
-        if (*end || value < 1 || value > 100000000) {
-            fprintf(stderr, "usage: %s [runs] [--sg=32|64] [--verify-only]\n", argv[0]);
-            return 1;
-        }
-        runs = uint32_t(value);
-    }
-
-    tart::Instance inst;
-    if (inst.getNumDevices() == 0) { fprintf(stderr, "no Vulkan device\n"); return 1; }
-    auto dev = inst.getDevice(0);
-    const auto &meta = dev->getMetadata();
-    unsigned sg = forced_sg ? forced_sg : meta.subgroupSize;
-    uint32_t req_sg = 0;
-    if (forced_sg) {
-        if (!meta.subgroupSizeControl) {
-            fprintf(stderr, "device does not support VK_EXT_subgroup_size_control\n");
-            return 1;
-        }
-        if (forced_sg < meta.minSubgroupSize || forced_sg > meta.maxSubgroupSize) {
-            fprintf(stderr, "requested subgroup size %u outside device range [%u, %u]\n",
-                    forced_sg, meta.minSubgroupSize, meta.maxSubgroupSize);
-            return 1;
-        }
-        req_sg = forced_sg;
-    } else if (meta.subgroupSizeControl &&
-               sg >= meta.minSubgroupSize && sg <= meta.maxSubgroupSize) {
-        req_sg = sg;
-    }
-    if (sg != 32 && sg != 64) { fprintf(stderr, "unsupported sg %u\n", sg); return 1; }
+    VkArgs args{32000};
+    if (!parse_vk_args(argc, argv, args))
+        return 1;
+    VkCtx ctx;
+    if (!init_vk_ctx(ctx, args.forced_sg))
+        return 1;
 
     printf("%s, subgroup size %u%s, 256x256 transpose\n",
-           meta.name().c_str(), sg, req_sg ? " (required)" : "");
+           ctx.name.c_str(), ctx.sg, ctx.req_sg ? " (required)" : "");
 
-    Runner butterfly(dev, kButterflyShader, sg, req_sg);
-    Runner ballot(dev, kBallotShader, sg, req_sg);
+    Runner butterfly(ctx.dev, kButterflyShader, ctx.sg, ctx.req_sg);
+    Runner ballot(ctx.dev, kBallotShader, ctx.sg, ctx.req_sg);
 
     for (uint32_t seed = 1; seed <= 8; ++seed) {
         Matrix32 in = make_matrix(seed * 2654435761u);
@@ -308,15 +237,13 @@ static int run_app(int argc, char **argv)
             return 1;
     }
     printf("PASS: 8 random 256x256 matrices (65536 bits each), butterfly + ballot\n");
-    if (verify_only)
+    if (args.verify_only)
         return 0;
 
     printf("Median of 7 warmed samples; register-resident (loads/stores amortized).\n");
     Matrix32 in = make_matrix(0x12345678u);
-    double ns_bf = butterfly.bench(in, runs);
-    double ns_bl = ballot.bench(in, runs);
-    printf("%-14s %10.1f ns/run\n", "butterfly", ns_bf);
-    printf("%-14s %10.1f ns/run\n", "ballot", ns_bl);
+    printf("%-14s %10.1f ns/run\n", "butterfly", butterfly.bench(in, args.runs));
+    printf("%-14s %10.1f ns/run\n", "ballot", ballot.bench(in, args.runs));
     return 0;
 }
 

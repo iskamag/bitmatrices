@@ -28,24 +28,15 @@
 
 #include "peel.h"
 
-/* ------------------------------------------------------------------ */
-/*  one peel pass: acc = OR of the rows selected by `active`           */
-/* ------------------------------------------------------------------ */
-
-/* ------------------------------------------------------------------ */
-
-/* ------------------------------------------------------------------ */
-
-int main(void)
+int main(int argc, char **argv)
 {
-    srand(time(NULL));
+    int verify_only = parse_verify_only(argc, argv);
+    srand(1);
     static Vector vectors[NUM_BITS];
     static Vector result;
     static Vector fix_result;
 
-        build_graph(vectors);
-
-    /* object N-1 is root, always alive (every row points to it) */
+    build_graph(vectors);
     mark_root_rows(vectors);
 
     /* ---------------------------------------------------------------- */
@@ -75,6 +66,16 @@ int main(void)
         if (eq) { conv_pass = p - 1; break; }
     }
     int live_fix = popcount_words(fix_result.word, ACTIVE_WORDS);
+    if (verify_only) {
+        compute_live_set(&result, vectors, conv_pass);
+        if (!words_equal(result.word, fix_result.word, ACTIVE_WORDS)) {
+            fprintf(stderr, "peel_space verify FAIL\n");
+            return 1;
+        }
+        printf("peel_space %dx%d verify PASS (fixpoint=%d at pass %d)\n",
+               NUM_BITS, NUM_BITS, live_fix, conv_pass);
+        return 0;
+    }
 
     /* ---------------------------------------------------------------- */
     /*  compare a range of peel counts                                   */
@@ -95,21 +96,12 @@ int main(void)
 
     for (int pi = 0; pi < np; pi++) {
         int p = pass_list[pi];
-
-        struct timespec t0, t1;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (int run = 0; run < RUNS; run++) {
-            compute_live_set(&result, vectors, p);
-            asm volatile("" : : "m"(result) : "memory");
-        }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double sec = BENCH_SEC(RUNS, result, compute_live_set(&result, vectors, p));
 
         int live = popcount_words(result.word, ACTIVE_WORDS);
         int dead = NUM_BITS - live;
         int excess = live - live_fix;
-        if (excess < 0) excess = 0;
         double retain_pct = 100.0 * (double)live / (double)NUM_BITS;
-        double sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
         double ns_run = (sec / RUNS) * 1e9;
         double ns_pass = ns_run / p;
 

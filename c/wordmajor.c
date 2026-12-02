@@ -212,31 +212,9 @@ static void compute_live_set_avx512(uint64_t *out, int passes)
         live512_partial(out, passes - 1);
 }
 
-static void scalar_live_set(uint64_t *out, int passes)
-{
-    uint64_t active[ACTIVE_WORDS];
-    for (int w = 0; w < ACTIVE_WORDS; w++)
-        active[w] = out[w] = UINT64_MAX;
-    for (int p = 0; p < passes; p++) {
-        uint64_t next[ACTIVE_WORDS] = {0};
-        for (int src = 0; src < NUM_BITS; src++)
-            if ((active[src >> 6] >> (src & 63)) & 1)
-                for (int w = 0; w < VEC_WORDS; w++)
-                    next[w] |= matrix[w][src];
-        for (int w = 0; w < ACTIVE_WORDS; w++) {
-            out[w] = next[w];
-            active[w] &= next[w];
-        }
-    }
-}
-
 int main(int argc, char **argv)
 {
-    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
-    if (argc > 1 && !verify_only) {
-        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
-        return 2;
-    }
+    int verify_only = parse_verify_only(argc, argv);
 
     int have_avx512 = avx512_wm_available();
     uint64_t expected[VEC_WORDS], result[VEC_WORDS], result512[VEC_WORDS];
@@ -257,7 +235,7 @@ int main(int argc, char **argv)
             build_graph_wm(matrix);
             mark_root_wm(matrix);
         }
-        scalar_live_set(expected, PASSES);
+        scalar_live_set_wm(expected, matrix, PASSES);
         memset(result, 0xa5, sizeof result);
         compute_live_set(result, PASSES);
         ok = ok && !memcmp(result, expected, sizeof expected);
@@ -278,14 +256,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < RUNS; run++) {
-        compute_live_set(result, PASSES);
-        asm volatile("" : : "m"(result) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double sec = BENCH_SEC(RUNS, result, compute_live_set(result, PASSES));
     double ns_run = (sec / RUNS) * 1e9;
 
     double matrix_kb = (double)NUM_BITS * VEC_WORDS * sizeof(uint64_t) / 1024.0;
@@ -295,13 +266,7 @@ int main(int argc, char **argv)
            "AVX2", sec, RUNS / sec, ns_run, ns_run / PASSES);
 
     if (have_avx512) {
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (int run = 0; run < RUNS; run++) {
-            compute_live_set_avx512(result512, PASSES);
-            asm volatile("" : : "m"(result512) : "memory");
-        }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double sec512 = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+        double sec512 = BENCH_SEC(RUNS, result512, compute_live_set_avx512(result512, PASSES));
         double ns512 = (sec512 / RUNS) * 1e9;
         printf("%-14s %10.3f %12.0f %12.1f %12.1f\n",
                "AVX-512", sec512, RUNS / sec512, ns512, ns512 / PASSES);

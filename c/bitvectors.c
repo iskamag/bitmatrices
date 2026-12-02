@@ -52,16 +52,6 @@ static void compute_offset_table(uint16_t *restrict offsets,
   }
 }
 
-static void scalar_offset_table(uint16_t *out, const uint64_t *live)
-{
-  uint16_t dead = 0;
-  for (int i = 0; i < NUM_BITS; i++) {
-    out[i] = dead;
-    if (!((live[i >> 6] >> (i & 63)) & 1))
-      dead++;
-  }
-}
-
 static void scalar_live_set_masked(uint64_t *out, const Vector *vecs, int passes)
 {
   uint64_t active[ACTIVE_WORDS];
@@ -88,11 +78,7 @@ static void scalar_live_set_masked(uint64_t *out, const Vector *vecs, int passes
 
 int main(int argc, char **argv)
 {
-  int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
-  if (argc > 1 && !verify_only) {
-    fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
-    return 2;
-  }
+  int verify_only = parse_verify_only(argc, argv);
 
   srand(1);
   static Vector vectors[NUM_BITS];
@@ -135,42 +121,15 @@ int main(int argc, char **argv)
     return 0;
   }
 
-  struct timespec live_t0, live_t1, offset_t0, offset_t1;
-
-  clock_gettime(CLOCK_MONOTONIC, &live_t0);
-  for (int run = 0; run < RUNS; run++) {
-    compute_live_set(&result, vectors, PASSES);
-    asm volatile("" : : "m"(result) : "memory");
-  }
-  clock_gettime(CLOCK_MONOTONIC, &live_t1);
-
-  double live512_sec = 0.0;
-  if (have_avx512) {
-    struct timespec t512_0, t512_1;
-    clock_gettime(CLOCK_MONOTONIC, &t512_0);
-    for (int run = 0; run < RUNS; run++) {
-      compute_live_set_avx512(&result512, vectors, PASSES, 1);
-      asm volatile("" : : "m"(result512) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t512_1);
-    live512_sec = (t512_1.tv_sec - t512_0.tv_sec) +
-                  (t512_1.tv_nsec - t512_0.tv_nsec) / 1e9;
-  }
-
-  clock_gettime(CLOCK_MONOTONIC, &offset_t0);
-  for (int run = 0; run < RUNS; run++) {
-    compute_offset_table(offsets, result.word);
-    asm volatile("" : : "m"(offsets) : "memory");
-  }
-  clock_gettime(CLOCK_MONOTONIC, &offset_t1);
+  double live_sec = BENCH_SEC(RUNS, result, compute_live_set(&result, vectors, PASSES));
+  double live512_sec = have_avx512
+      ? BENCH_SEC(RUNS, result512, compute_live_set_avx512(&result512, vectors, PASSES, 1))
+      : 0.0;
+  double offset_sec = BENCH_SEC(RUNS, offsets, compute_offset_table(offsets, result.word));
 
   for (int i = 0; i < NUM_BITS; i++)
     offset_sum += offsets[i];
 
-  double live_sec = (live_t1.tv_sec - live_t0.tv_sec) +
-                    (live_t1.tv_nsec - live_t0.tv_nsec) / 1e9;
-  double offset_sec = (offset_t1.tv_sec - offset_t0.tv_sec) +
-                      (offset_t1.tv_nsec - offset_t0.tv_nsec) / 1e9;
   double live_ns_run = (live_sec / RUNS) * 1e9;
   double live_ns_pass = live_ns_run / PASSES;
   double offset_ns_run = (offset_sec / RUNS) * 1e9;

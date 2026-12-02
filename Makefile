@@ -40,7 +40,7 @@ cl: $(BUILD)/cl/bitvectors_opencl
 VK_SRCS := $(wildcard vk/*.cpp)
 VK_BINS := $(patsubst vk/%.cpp,$(BUILD)/vk/%,$(VK_SRCS))
 
-$(BUILD)/vk/%: vk/%.cpp | $(BUILD)/vk
+$(BUILD)/vk/%: vk/%.cpp vk/vk_common.hpp | $(BUILD)/vk
 	$(CXX) $(VKFLAGS) -o $@ $< $(VKLDFLAGS)
 
 vk: $(VK_BINS)

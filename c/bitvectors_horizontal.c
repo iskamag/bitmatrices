@@ -131,18 +131,9 @@ static void scalar_live_set(uint64_t *out, int passes)
     memcpy(out, active, sizeof active);
 }
 
-static double elapsed(struct timespec a, struct timespec b)
-{
-    return (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) * 1e-9;
-}
-
 int main(int argc, char **argv)
 {
-    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
-    if (argc > 1 && !verify_only) {
-        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
-        return 2;
-    }
+    int verify_only = parse_verify_only(argc, argv);
 
     __builtin_cpu_init();
     int have_avx2 = !!__builtin_cpu_supports("avx2");
@@ -202,27 +193,14 @@ int main(int argc, char **argv)
     printf("%-14s %10s %12s %12s %12s\n",
            "impl", "time(s)", "runs/sec", "ns/run", "ns/pass");
 
-    struct timespec t0, t1;
     if (have_avx2) {
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (int run = 0; run < RUNS; run++) {
-            compute_live_set(result, refs, PASSES);
-            asm volatile("" : : "m"(result) : "memory");
-        }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double sec = elapsed(t0, t1);
+        double sec = BENCH_SEC(RUNS, result, compute_live_set(result, refs, PASSES));
         double ns = sec * 1e9 / RUNS;
         printf("%-14s %10.3f %12.0f %12.1f %12.1f\n",
                "AVX2 column", sec, RUNS / sec, ns, ns / PASSES);
     }
     if (have_avx512) {
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (int run = 0; run < RUNS; run++) {
-            compute_live_set_avx512(result, tiles, PASSES);
-            asm volatile("" : : "m"(result) : "memory");
-        }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double sec = elapsed(t0, t1);
+        double sec = BENCH_SEC(RUNS, result, compute_live_set_avx512(result, tiles, PASSES));
         double ns = sec * 1e9 / RUNS;
         printf("%-14s %10.3f %12.0f %12.1f %12.1f\n",
                "AVX-512 x8", sec, RUNS / sec, ns, ns / PASSES);

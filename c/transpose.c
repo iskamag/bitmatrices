@@ -11,6 +11,8 @@
 #define N NUM_BITS
 #define W ACTIVE_WORDS
 
+static uint64_t pt[VEC_WORDS][NUM_BITS] __attribute__((aligned(64)));
+
 static inline int avx512_available(void)
 {
     __builtin_cpu_init();
@@ -325,14 +327,7 @@ static double bench_full(const char *label, full_fn fn, RefSet *refs, int runs, 
     int ok = verify_pointed_by(refs);
     *ok_out = ok;
 
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < runs; run++) {
-        fn(refs);
-        asm volatile("" : : "m"(refs) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double sec = BENCH_SEC(runs, refs, fn(refs));
     double ns = (sec / runs) * 1e9;
     printf("%-16s %10.3f %12.1f %12.1f %8s\n",
            label, sec, runs / sec, ns, ok ? "PASS" : "FAIL");
@@ -341,28 +336,19 @@ static double bench_full(const char *label, full_fn fn, RefSet *refs, int runs, 
 
 #define BENCH_COL(label, body)                                          \
     do {                                                                \
-        clock_gettime(CLOCK_MONOTONIC, &t0);                            \
-        for (int run = 0; run < (RUNS); run++) {                        \
-            body;                                                       \
-            asm volatile("" : : "m"(refs) : "memory");                  \
-        }                                                               \
-        clock_gettime(CLOCK_MONOTONIC, &t1);                            \
-        sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;\
+        double _csec = BENCH_SEC(RUNS, refs, body);                     \
         printf("%-16s %10.3f %12.0f %12.1f\n",                          \
-               label, sec, RUNS / sec, (sec / RUNS) * 1e9);             \
+               label, _csec, RUNS / _csec, (_csec / RUNS) * 1e9);       \
     } while (0)
 
 int main(int argc, char **argv)
 {
-    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
-    if (argc > 1 && !verify_only) {
-        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
-        return 2;
-    }
+    int verify_only = parse_verify_only(argc, argv);
 
     srand(1);
     _Alignas(64) static RefSet refs[NUM_BITS];
-    build_points_to_matrix();
+    build_graph_wm(pt);
+    mark_root_wm(pt);
 
     int have_avx512 = avx512_available();
     int have_gfni = gfni_available();
@@ -412,8 +398,6 @@ int main(int argc, char **argv)
     }
 
     int target = N / 2;
-    struct timespec t0, t1;
-    double sec;
 
     printf("transpose : points-to -> pointed-by (%dx%d)\n\n", N, N);
     printf("%-16s %10s %12s %12s\n", "phase", "time(s)", "runs/sec", "ns/run");

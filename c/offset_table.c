@@ -168,28 +168,9 @@ static void compute_offset_table_avx512(uint16_t *restrict out,
     }
 }
 
-/* ------------------------------------------------------------------ */
-/*  scalar reference                                                   */
-/* ------------------------------------------------------------------ */
-static void scalar_offset_table(uint16_t *restrict offsets,
-                                const uint64_t *restrict live_set)
-{
-    int dead_before = 0;
-    for (int i = 0; i < NUM_BITS; i++) {
-        offsets[i] = (uint16_t)dead_before;
-        int alive = (live_set[i >> 6] >> (i & 63)) & 1;
-        if (!alive)
-            dead_before++;
-    }
-}
-
 int main(int argc, char **argv)
 {
-    int verify_only = argc == 2 && !strcmp(argv[1], "--verify-only");
-    if (argc > 1 && !verify_only) {
-        fprintf(stderr, "usage: %s [--verify-only]\n", argv[0]);
-        return 2;
-    }
+    int verify_only = parse_verify_only(argc, argv);
 
     srand(1);
     static Vector vectors[NUM_BITS];
@@ -235,14 +216,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int run = 0; run < RUNS; run++) {
-        compute_offset_table(offsets, result.word);
-        asm volatile("" : : "m"(offsets) : "memory");
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double sec = BENCH_SEC(RUNS, offsets, compute_offset_table(offsets, result.word));
 
     unsigned sum = 0;
     for (int i = 0; i < NUM_BITS; i++)
@@ -256,13 +230,8 @@ int main(int argc, char **argv)
     printf("%-16s %10.3f %12.1f\n", "LUT AVX2", sec, (sec / RUNS) * 1e9);
 
     if (have_avx512) {
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (int run = 0; run < RUNS; run++) {
-            compute_offset_table_avx512(offsets512, result.word);
-            asm volatile("" : : "m"(offsets512) : "memory");
-        }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double sec512 = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+        double sec512 = BENCH_SEC(RUNS, offsets512,
+                                  compute_offset_table_avx512(offsets512, result.word));
         printf("%-16s %10.3f %12.1f\n", "BITALG AVX-512", sec512, (sec512 / RUNS) * 1e9);
     } else {
         printf("%-16s SKIP (requires AVX512F+VL+BW+BITALG+POPCNT)\n", "BITALG AVX-512");
