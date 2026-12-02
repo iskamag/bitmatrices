@@ -9,7 +9,7 @@ CFLAGS := -O3 -march=native
 TART_DIR   ?= tart
 TART_BUILD ?= tart-build
 VKFLAGS    := -std=c++17 -O2 -I$(TART_DIR)/include
-VKLDFLAGS  := -L$(TART_BUILD) -Wl,-rpath,$(TART_BUILD) -ltart
+VKLDFLAGS  := -L$(TART_BUILD) -Wl,-rpath,$(abspath $(TART_BUILD)) -ltart
 
 all: c cl vk
 
@@ -35,12 +35,15 @@ $(BUILD)/cl/bitvectors_opencl: cl/bitvectors_opencl.c cl/kernel.cl | $(BUILD)/cl
 cl: $(BUILD)/cl/bitvectors_opencl
 
 # ---------------------------------------------------------------------------
-# Vulkan (single-wave subgroup ballot port in vk/peel_vulkan.cpp)
+# Vulkan (single-wave subgroup kernels via tart)
 # ---------------------------------------------------------------------------
-$(BUILD)/vk/peel_vulkan: vk/peel_vulkan.cpp | $(BUILD)/vk
+VK_SRCS := $(wildcard vk/*.cpp)
+VK_BINS := $(patsubst vk/%.cpp,$(BUILD)/vk/%,$(VK_SRCS))
+
+$(BUILD)/vk/%: vk/%.cpp | $(BUILD)/vk
 	$(CXX) $(VKFLAGS) -o $@ $< $(VKLDFLAGS)
 
-vk: $(BUILD)/vk/peel_vulkan
+vk: $(VK_BINS)
 
 # ---------------------------------------------------------------------------
 # Clean

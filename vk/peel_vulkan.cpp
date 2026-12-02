@@ -49,21 +49,21 @@ void main()
 {
     const uint lane = gl_LocalInvocationID.x;
 
+    // Coalesced SoA layout: refs[w * 256 + node] so lanes read consecutive dwords.
     uint incoming[PEEL_NODES][8];
     for (uint k = 0; k < PEEL_NODES; ++k)
     {
-        const uint row = (lane + k * PEEL_SG) * 8u;
+        const uint node = lane + k * PEEL_SG;
         for (uint w = 0; w < 8; ++w)
-            incoming[k][w] = refs[row + w];
+            incoming[k][w] = refs[w * 256u + node];
     }
 
     uint live[8];
     uint checksum_lo = 0u, checksum_hi = 0u;
 
-    // The seed is ~0, like the HIP kernel's reset. Guarded builds read it from a
-    // volatile buffer so the peel of a repetition cannot be hoisted out of the
-    // loop; the load for the next repetition is issued one iteration early so
-    // its latency hides behind the peel.
+    // The seed is ~0. Guarded builds read it from a volatile buffer so the peel
+    // cannot be hoisted; the next load is issued one iteration early to hide
+    // latency behind the peel.
     uint live_seed = $FIRST_SEED$;
     for (uint run = 0; run < runs; ++run)
     {
@@ -96,7 +96,7 @@ void main()
             }
 
             // Starting from all ones the peel is a descending chain, so the
-            // old mask need not be retained (same identity as the HIP port).
+            // old mask need not be retained.
             for (uint w = 0; w < 8; ++w)
                 live[w] = next[w];
         }
@@ -150,12 +150,17 @@ static Matrix transpose(const Matrix &rows)
     return refs;
 }
 
-// Reinterpret the u64 rows as u32 words, low word first, matching the u32
-// indexing of hip/live_set_scalar.h.
+// Pack pointed-by u64 rows into coalesced SoA u32 layout: out[w * 256 + node].
 static Refs refs_words(const Matrix &refs)
 {
     Refs out{};
-    std::memcpy(out.data(), refs.data(), sizeof(Matrix));
+    for (int node = 0; node < kNodes; ++node) {
+        for (int w64 = 0; w64 < 4; ++w64) {
+            uint64_t v = refs[node * 4 + w64];
+            out[(2 * w64 + 0) * kNodes + node] = uint32_t(v);
+            out[(2 * w64 + 1) * kNodes + node] = uint32_t(v >> 32);
+        }
+    }
     return out;
 }
 
@@ -188,7 +193,7 @@ static Matrix graph(int kind, uint32_t seed)
     return rows;
 }
 
-// Benchmarks reuse the HIP harness' graph classes 6..9 so the numbers line up.
+// Graph classes 6..9 match the benchmark suite (triangular, sparse, dense, root-pinned).
 static Matrix research_graph(int kind, uint32_t seed)
 {
     Matrix rows = graph(kind < 9 ? kind : 0, seed);
@@ -414,6 +419,9 @@ static int run(int argc, char **argv)
             return 1;
         }
         req_sg = forced_sg;
+    } else if (meta.subgroupSizeControl &&
+               sg >= meta.minSubgroupSize && sg <= meta.maxSubgroupSize) {
+        req_sg = sg;
     }
     if (sg != 32 && sg != 64) {
         fprintf(stderr, "unsupported subgroup size %u (need 32 or 64)\n", sg);
